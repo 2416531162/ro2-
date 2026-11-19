@@ -198,6 +198,20 @@ class FusionConfig:
     heading_straight_tau_s: float = 2.0
     heading_turn_tau_s: float = 0.15
     heading_turn_rate_deg_s: float = 3.0
+    # 测向「可信」才纠 IMU 航向（Gen5，2026-11-19 用户：「IMU 权重加大，卫星只在可信的时候纠偏」）。
+    # 可信 = 卫星可信（双固定 + 基线 TRUSTED_BASELINE_M）且测向解算用星 ≥ heading_trust_min_sats，或在
+    # heading_trust_low_sats 到 heading_trust_min_sats 之间且测向 σ ≤ heading_trust_low_sats_max_sigma_deg。
+    # 11-19 实录 4 段 IMU 直行按 RTK 轨迹方向对比：测向用星 ≥20 时偏 ≤0.7°，15–19 颗时偏到 3.4°（σ 报 1.0–1.6°）；
+    # σ < 1.0° 的都 ≤0.44°。IMU（SCH16T-K01，零偏不稳定 0.3°/h）同期 ≤0.4°。
+    # IMU 正常时不可信的测向完全不纠航向（不快校、不学漂移、不让控制输出直接对齐，也不进测向偏差学习）；
+    # IMU 断了照旧全用。heading_trust_gate = False 不启用（旧车）
+    heading_trust_gate: bool = False
+    heading_trust_min_sats: int = 20
+    heading_trust_low_sats: int = 17
+    heading_trust_low_sats_max_sigma_deg: float = 1.0
+    # 同上启用时：直行、IMU 正常，测向和推算差得多（> innovation_gate_sigma 个 σ）也要连续这么久、彼此一致
+    # （REANCHOR_SPREAD_DEG 内）才按测向快校。11-19 03:57 那趟用星 20–21 颗的测向也连着偏了 4° 两秒，原来一帧就快校跟过去
+    heading_recover_persist_s: float = 3.0
     gyro_margin_deg_s: float = 0.5
     stationary_speed_mps: float = 0.002
     stationary_time_s: float = 1.0
@@ -256,7 +270,8 @@ class FusionConfig:
             if name == 'yaw_input':
                 continue
             if name in ('hold_budget_enabled', 'continuous_output', 'heading_bias_learning', 'wheel_increment_enabled',
-                        'wheel_scale_auto', 'sensor_failover_enabled', 'tilt_compensation_enabled', 'ground_speed_still'):
+                        'wheel_scale_auto', 'sensor_failover_enabled', 'tilt_compensation_enabled', 'ground_speed_still',
+                        'heading_trust_gate'):
                 if type(value) is not bool:
                     raise ValueError(name + ' 必须是布尔值')
                 continue
@@ -268,7 +283,9 @@ class FusionConfig:
             elif name in ('yaw_scale_sigma', 'heading_sync_s', 'antenna_height_m', 'rtk_hold_s', 'dual_weight_m', 'fix_jitter_k',
                           'rejoin_rate_mps', 'hold_wheel_scale_error', 'hold_slip_per_m', 'hold_slip_mps',
                           'hold_turn_slip_m_per_rad', 'hold_turn_scale_error',
-                          'course_init_distance_m', 'course_refine_distance_m', 'course_align_distance_m'):
+                          'course_init_distance_m', 'course_refine_distance_m', 'course_align_distance_m',
+                          'heading_trust_min_sats', 'heading_trust_low_sats', 'heading_trust_low_sats_max_sigma_deg',
+                          'heading_recover_persist_s'):
                 if value < 0:
                     raise ValueError(name + ' 不能为负')
             elif name not in ('baseline_yaw_body_deg', 'mount_offset_deg', 'drive_differential') and value <= 0:
@@ -606,6 +623,10 @@ class _State:
         self.heading_recovery_t = -math.inf # 最近一次按测向快校的时刻
         self.heading_innovation = self.heading_test_ratio = 0.0
         self.heading_gain = 0.0
+        self.heading_untrusted = 0          # IMU 正常、测向不够可信而不纠的帧数（heading_trust_*）
+        self.heading_gated = False          # 最近一帧测向是否因不够可信没纠
+        self.disagree_since = None          # 直行时测向和推算一直差得多：从何时起、参照测向、偏离范围
+        self.disagree_ref = self.disagree_lo = self.disagree_hi = 0.0
         self.raw_gyro_bias = 0.0
         self.raw_bias_samples = 0
         # 测向偏差在线学习（heading_bias_learning）：dr_x/dr_y 纯推算的后轴位移累计（轮速 × 融合航向，不被 RTK 修正）；
@@ -1363,8 +1384,9 @@ class GnssFusion:
                  and sample.sigma_heading_deg >= 0)
         trusted = valid and bool(trusted)
         self._mark_trust(sample.t, trusted)
+        good = trusted and self._heading_quality(sample)
         s.snap_heading_t = (sample.t if valid and OUTPUT_SNAP_BASELINE_M[0] <= sample.length_m <= OUTPUT_SNAP_BASELINE_M[1]
-                            else -math.inf)
+                            and (good or not self._heading_gate_on()) else -math.inf)
         if not valid:
             s.heading_ok = False
             return
@@ -1373,7 +1395,7 @@ class GnssFusion:
         var = math.radians(max(cfg.heading_floor_deg, sample.sigma_heading_deg)) ** 2 + (rate * cfg.heading_sync_s) ** 2
         yaw = _wrap(raw + self._mount - s.heading_bias)
         if cfg.drive_differential:
-            self._adaptive_heading(sample, yaw, raw, var, trusted)
+            self._adaptive_heading(sample, yaw, raw, var, trusted, good)
             return
         if self._yaw_observation(yaw, var):
             s.heading_t, s.heading_ok, s.raw_yaw, s.raw_heading_var = sample.t, True, raw, var
@@ -1397,7 +1419,31 @@ class GnssFusion:
             s.heading_reset_t, s.rej_since = sample.t, None
             s.heading_resets += 1
 
-    def _adaptive_heading(self, sample, yaw, raw, variance, trusted):
+    def _heading_gate_on(self):
+        return self.config.heading_trust_gate
+
+    def _disagree_persists(self, t, yaw):
+        """直行、IMU 正常时：可信测向和推算差得多已连续 heading_recover_persist_s，且这期间测向彼此一致。"""
+        s = self._s
+        if s.disagree_since is None:
+            s.disagree_since, s.disagree_ref, s.disagree_lo, s.disagree_hi = t, yaw, 0.0, 0.0
+            return False
+        d = _wrap(yaw - s.disagree_ref)
+        s.disagree_lo, s.disagree_hi = min(s.disagree_lo, d), max(s.disagree_hi, d)
+        if s.disagree_hi - s.disagree_lo > math.radians(REANCHOR_SPREAD_DEG):
+            s.disagree_since, s.disagree_ref, s.disagree_lo, s.disagree_hi = t, yaw, 0.0, 0.0
+            return False
+        return t - s.disagree_since >= self.config.heading_recover_persist_s
+
+    def _heading_quality(self, sample):
+        """测向本身够不够可信（见 FusionConfig.heading_trust_*）：用星够多，或用星略少但 σ 小。"""
+        cfg = self.config
+        if sample.sats >= cfg.heading_trust_min_sats:
+            return True
+        return (sample.sats >= cfg.heading_trust_low_sats
+                and sample.sigma_heading_deg <= cfg.heading_trust_low_sats_max_sigma_deg)
+
+    def _adaptive_heading(self, sample, yaw, raw, variance, trusted, good=True):
         """Gen5：有效测向都用（rtk_node 判有效：整周固定、基线 0.30–0.50 m），不拿 IMU 否决测向
         （2026-10-05 用户：「原来的检查必须删除，这种检查是不合理的」；IMU 只是辅助）。
         增益照常限幅：直行慢校、转弯或和推算差得多时快校；限幅通过放大 R 实现，转弯/接回时不把角度差学成 IMU 漂移率。
@@ -1432,13 +1478,28 @@ class GnssFusion:
             self._yaw_observation(yaw, variance)
             s.heading_t, s.heading_ok, s.raw_yaw, s.raw_heading_var = sample.t, True, raw, variance
             return
+        # IMU 正常而测向不够可信：IMU 为主，这帧测向不纠航向（测向本身照样算「收到过」，定位可用性不变）
+        gated = self._heading_gate_on() and imu_ok and not good
+        s.heading_gated = gated
+        if gated:
+            s.heading_untrusted += 1
+            s.heading_gain = 0.0
+            s.disagree_since = None
+            s.heading_t, s.heading_ok = sample.t, True
+            s.rej_since = None
+            return
         # 和推算差得多（超过 innovation_gate_sigma 个 σ）：错的是推算，承认推算过于自信、按测向快校
         recovering = s.heading_test_ratio > 1.0
+        if self._heading_gate_on() and imu_ok and not turning and recovering:
+            recovering = self._disagree_persists(sample.t, yaw)
+        else:
+            s.disagree_since = None
         if recovering:
             s.heading_recovery_t = sample.t
         dt = min(0.2, max(0.001, elapsed if math.isfinite(elapsed) else 0.05))
         recently_recovered = sample.t-s.heading_recovery_t <= HEADING_RECOVERY_S
-        tau = cfg.heading_turn_tau_s if turning or not imu_ok or recovering or recently_recovered else cfg.heading_straight_tau_s
+        tau = (cfg.heading_turn_tau_s if turning or not imu_ok or recovering or recently_recovered
+               else cfg.heading_straight_tau_s)
         max_gain = -math.expm1(-dt / tau)
         variance *= max(1.0, cfg.heading_correlation_s / dt)
         if recovering:
@@ -2131,6 +2192,7 @@ class GnssFusion:
             'raw_gyro_bias_deg_s': math.degrees(s.raw_gyro_bias) if cfg.yaw_input == 'angle' else None,
             'heading_filter': {'innovation_deg': math.degrees(s.heading_innovation),
                                'test_ratio': s.heading_test_ratio, 'gain': s.heading_gain,
+                               'untrusted_skipped': s.heading_untrusted, 'gated': s.heading_gated,
                                'bias_kind': 'angle_drift' if cfg.yaw_input == 'angle' else 'gyro_bias'},
             'alignment': {'x_m': s.x - s.output_x if cfg.continuous_output and s.output_ready else 0.0,
                           'y_m': s.y - s.output_y if cfg.continuous_output and s.output_ready else 0.0,

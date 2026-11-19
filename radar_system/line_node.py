@@ -428,6 +428,11 @@ def load_fusion_config(gnss_fusion, path):
         # 另一次 0.55 → 1.78°（转完要 1–2 s 才跟回测向）；3% 时 0.45 / 0.67°，直走的抖动照样少
         overrides.setdefault('yaw_scale_sigma', 0.03)
         overrides.setdefault('yaw_walk_deg_sqrt_s', 0.03)
+        # 2026-11-19 用户：「IMU 权重加大，卫星只在可信的时候纠偏」（SCH16T-K01 零偏不稳定 0.3°/h）。
+        # 测向可信（双固定、基线 0.30–0.50 m、测向用星 ≥20，或 17–19 颗且 σ ≤1.0°）才纠；IMU 正常时不可信的测向完全不纠；
+        # 可信但和推算差得多，直行时要连续 3 s 一致才快校（见 FusionConfig.heading_trust_*）。
+        # 可信测向直行仍按 2 s 慢校（用户 11-19：放慢到 10 s 不行，IMU 准但对准差 0.1° 也要及时纠回来）
+        overrides.setdefault('heading_trust_gate', True)
         # 卫星位置不可信（双天线位置互检不过）或固定解中断（平板中转断流、浮点、单点）时只靠 IMU + 轮速推算走、不降速
         # （2026-10-06 晚用户：「即使浮点都可以靠 imu 继续」）；满 8 s 先停喷、再走 1 s 停车（10-07 用户），恢复固定解后接回
         overrides.setdefault('rtk_hold_s', RTK_LOST_PAINT_STOP_S + RTK_LOST_STOP_DELAY_S)
