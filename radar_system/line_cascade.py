@@ -336,11 +336,13 @@ class ImuFirstConfig:
     crab_max_roll_deg: float = 8.0
     crab_roll_fresh_s: float = 0.3
     # 画线时往回拉加强（2026-10-11 用户）：卫星可信时喷头横偏同一边持续超过 boost_e_m 走满 boost_persist_m，车头最多偏
-    # max_bias_deg 放到 boost_max_bias_deg；回到 boost_release_e_m 以内或卫星不可信恢复
+    # max_bias_deg 放到 boost_max_bias_deg；回到 boost_release_e_m 以内或卫星连续不可信走满 boost_rtk_gap_m 恢复
+    # （2026-11-19：原来卫星一拍不可信就清零，约 2% 的拍子不可信，加强几乎开不起来）
     boost_e_m: float = 0.01
     boost_release_e_m: float = 0.005
     boost_persist_m: float = 1.0
     boost_max_bias_deg: float = 0.6
+    boost_rtk_gap_m: float = 0.3
 
     def __post_init__(self):
         for name in ('observer_m', 'fast_observer_m', 'max_heading_fix_deg', 'k_e', 'max_bias_deg', 'rate_deg_s', 'jump_m',
@@ -356,7 +358,7 @@ class ImuFirstConfig:
                      'position_follow_tau_m', 'position_follow_near_tau_m', 'fit_anchor_sigma', 'target_accel_deg_s2',
                      'head_k_e', 'head_max_bias_deg', 'crab_prior_sigma', 'crab_max', 'crab_roll_tau_s',
                      'crab_max_roll_deg', 'crab_roll_fresh_s', 'boost_e_m', 'boost_release_e_m', 'boost_persist_m',
-                     'boost_max_bias_deg'):
+                     'boost_max_bias_deg', 'boost_rtk_gap_m'):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(name + ' 必须是有限正数')
@@ -1085,27 +1087,32 @@ def paint_pull(cfg, along_m):
 
 class PullBoost:
     """画线时往回拉加强（ImuFirstConfig.boost_*，2026-10-11 用户）：卫星可信、喷头横偏同一边持续超过 boost_e_m 走满
-    boost_persist_m 就打开，回到 boost_release_e_m 以内或卫星不可信就关。每条直线 reset。"""
+    boost_persist_m 就打开，回到 boost_release_e_m 以内就关。卫星不可信的拍子不累计也不清零，连续不可信走满
+    boost_rtk_gap_m 才清零（2026-11-19：偶尔一拍不可信不再把加强打掉）。每条直线 reset。"""
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.reset()
 
     def reset(self):
-        self.on, self.sign, self.dist = False, 0, 0.0
+        self.on, self.sign, self.dist, self.gap = False, 0, 0.0, 0.0
 
     def update(self, e, rtk_good, step):
         cfg = self.cfg
+        step = max(0.0, step) if math.isfinite(step) else 0.0
         if e is None or not math.isfinite(e) or not rtk_good:
-            self.reset()
-            return False
+            self.gap += step
+            if self.gap >= cfg.boost_rtk_gap_m - 1e-9:
+                self.reset()
+            return self.on
+        self.gap = 0.0
         if abs(e) <= cfg.boost_release_e_m:
             self.reset()
         elif abs(e) > cfg.boost_e_m:
             sign = 1 if e > 0 else -1
             if sign != self.sign:
                 self.on, self.sign, self.dist = False, sign, 0.0
-            self.dist += max(0.0, step)
+            self.dist += step
             if self.dist >= cfg.boost_persist_m - 1e-9:
                 self.on = True
         return self.on
