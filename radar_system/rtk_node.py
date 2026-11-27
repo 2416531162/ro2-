@@ -18,7 +18,7 @@
     /gnss/fix      sensor_msgs/NavSatFix，ANT1 位置（frame_id gnss），协方差 ENU 对角
     /gnss/heading  sensor_msgs/Imu，只有车头方向（ENU，东为 0 逆时针），已扣 ~/rtk/fusion.json 里的安装偏差；
                    航向无效时不发。后两个是 ROS 2 标准消息，Foxglove 地图、rviz2、rosbag、robot_localization 可直接用
-    /gnss/usb_bytes std_msgs/UInt8MultiArray，平板 USB 线收到的原始字节原样（攒 0.1 s 一条，不管当前用不用这一路）：
+    /gnss/usb_bytes std_msgs/UInt8MultiArray，平板 USB 线收到的原始字节原样（读到一块发一条、不攒，不管当前用不用这一路）：
                    接收机 COM2 的全部输出（含原始观测 OBSVMB / OBSVHB、星历）和平板插进来的 CORS 改正数行
                    `$RTCM3,<十六进制>`；作业记录存进 bag，事后精算（PPK）用。车端不解析原始观测
 
@@ -64,9 +64,6 @@ USB_TAKEOVER_S = 1.0
 USB_RUN_GAP_S = 0.5
 USB_TAKEOVER_MAX_SPEED_MPS = 0.05
 USB_AUTO = 'auto'                       # --usb-direct 默认：建 J17 的虚拟串口（usb_gadget.ensure）并读它
-# /gnss/usb_bytes：USB 线原始字节攒这么久或这么多发一条（约 20 KB/s，一秒 10 条，作业记录写得过来）
-USB_BYTES_PERIOD_S = 0.1
-USB_BYTES_MAX = 16384
 
 # sensor_msgs/NavSatStatus 的取值（照 nmea_navsat_driver 的对应：单点 FIX、伪距差分 SBAS、RTK 浮点/固定 GBAS）
 NO_FIX, FIX, SBAS_FIX, GBAS_FIX = -1, 0, 1, 2
@@ -145,8 +142,9 @@ class RtkNode(Node):
         self.pub_status = self.create_publisher(String, '/gnss/status', 1)
         self.pub_fix = self.create_publisher(NavSatFix, '/gnss/fix', 10)
         self.pub_heading = self.create_publisher(Imu, '/gnss/heading', 10)
-        self.pub_usb_bytes = self.create_publisher(UInt8MultiArray, '/gnss/usb_bytes', 50)
-        self.usb_bytes, self.usb_bytes_since, self.usb_bytes_error = bytearray(), None, None
+        # 读到一块发一条（不攒）：一秒几十到几百条，队列和作业记录订阅一样深（job_recorder.DEPTH 500）
+        self.pub_usb_bytes = self.create_publisher(UInt8MultiArray, '/gnss/usb_bytes', 500)
+        self.usb_bytes_error = None
         try:
             self.mount_offset_deg, self.baseline_yaw_body_deg = load_heading_calibration(fusion_config)
         except (OSError, ValueError, TypeError) as exc:
@@ -275,8 +273,8 @@ class RtkNode(Node):
                 self._bridge_error(source, '%s: %s' % (type(exc).__name__, exc))
                 time.sleep(0.5)
                 continue
-            if source == 'tablet_usb':
-                self.record_usb(data, time.monotonic())
+            if source == 'tablet_usb' and data:
+                self.record_usb(data)
             if data:
                 try:
                     self.on_serial_data(data, time.monotonic(), source)
@@ -284,22 +282,16 @@ class RtkNode(Node):
                     self._bridge_error(source, 'data: %s: %s' % (type(exc).__name__, exc))
                     self.get_logger().error('处理平板%s数据出错：%r' % (SOURCE_TEXT[source], exc))
 
-    def record_usb(self, data, now):
-        """USB 线收到的原始字节原样发到 /gnss/usb_bytes（作业记录存，事后精算用）：攒 USB_BYTES_PERIOD_S 秒或
-        USB_BYTES_MAX 字节发一条，读超时（线上没数据）时把攒着的发掉。只是旁路记录：出错只记下原因，不影响定位。"""
+    def record_usb(self, data):
+        """USB 线收到的原始字节原样发到 /gnss/usb_bytes（作业记录存，事后精算用）：读到一块马上发一条，不攒。
+        2026-11-27 去掉原来攒 0.1 s（或 16 KB）再发：消息的记录时刻就是车收到这块的时刻，不再晚最多 0.1 s。
+        只是旁路记录：出错只记下原因，不影响定位。"""
         try:
-            if data:
-                if not self.usb_bytes:
-                    self.usb_bytes_since = now
-                self.usb_bytes += data
-            if self.usb_bytes and (not data or len(self.usb_bytes) >= USB_BYTES_MAX
-                                   or now - self.usb_bytes_since >= USB_BYTES_PERIOD_S):
-                msg = UInt8MultiArray()
-                msg.data = array.array('B', self.usb_bytes)
-                self.usb_bytes = bytearray()
-                self.pub_usb_bytes.publish(msg)
+            msg = UInt8MultiArray()
+            msg.data = array.array('B', data)
+            self.pub_usb_bytes.publish(msg)
         except Exception as exc:            # 记录出错不能拖垮读线程
-            self.usb_bytes, self.usb_bytes_error = bytearray(), '%s: %s' % (type(exc).__name__, exc)
+            self.usb_bytes_error = '%s: %s' % (type(exc).__name__, exc)
 
     def _bridge_error(self, source, text):
         if source == 'bluetooth':

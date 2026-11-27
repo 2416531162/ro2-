@@ -284,6 +284,7 @@ class LineMission:
         self.cruise = self.tracker.cfg.cruise_mps
         self.pose = None
         self._last_tick = None
+        self._was_pivoting = False     # 上一拍跟踪器在原地转：转完那拍告诉融合用 RTK 重新起算（_note_pivot_end）
         self._hold_speed_limit = None
         self._speed_hold = DegradedSpeedLimiter()
         self._sent_motion = deque()    # 最近已下发的速度/转速，停车预估覆盖执行延迟里的指令。
@@ -1168,6 +1169,7 @@ class LineMission:
         除急停外的停车都渐停（SOFT_STOP_DECEL_MPS2）：没停下前不交还控制权，节点看 braking 照常下发。"""
         dt = CONTROL_DT if self._last_tick is None else max(0.0, min(0.2, now - self._last_tick))
         vx, wz, select = self._tick(now, motion_mode)
+        self._note_pivot_end(now)
         vx, wz = self._limit_decel(now, motion_mode, vx, wz, dt)
         self._check_paint_output_speed(vx)
         self.braking = (vx, wz) != (0.0, 0.0) and self.phase not in ('RUNNING', 'PAUSING', 'ORIENTING')
@@ -1199,6 +1201,19 @@ class LineMission:
             if callable(setter):
                 setter(painting)
         return vx, wz, select
+
+    def _note_pivot_end(self, now):
+        """每次原地转（起步前、换段）刚转完：告诉融合之后第一帧可信固定解用 RTK 重新起算位置、控制输出一步对齐
+        （gnss_fusion.PIVOT_RESTART_WINDOW_S；2026-11-27 用户「每次原地转后自动用 RTK 重新起算」）。出错只丢这一次。"""
+        pivoting = getattr(self.tracker, '_pivot', None) is not None
+        was, self._was_pivoting = self._was_pivoting, pivoting
+        if was and not pivoting:
+            restart = getattr(self.fusion, 'restart_after_pivot', None)
+            if callable(restart):
+                try:
+                    restart(now)
+                except Exception:
+                    pass
 
     def _tick(self, now, motion_mode):
         dt = CONTROL_DT if self._last_tick is None else max(0.0, min(0.2, now - self._last_tick))

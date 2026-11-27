@@ -155,8 +155,9 @@ README = '''# 作业记录（job_recorder 自动记）
 - std_msgs/UInt8MultiArray，`data` 是平板 USB 线收到的原始字节，按记录时间先后接起来就是完整的一条字节流
   （点开始前多留 120 s，给事后精算收敛）。里面有两种东西：
   1. 接收机 UM982 COM2 的全部输出，原样：车用的 BESTPOSB / HEADINGB / BESTVELB / BESTNAVHB，主、副天线原始观测
-     OBSVMB / OBSVHB（Unicore N4 二进制，同步字 `AA 44 B5`，消息 ID 12 / 13，5 Hz），GPS / BDS / GAL / GLO 星历
-     （EPHB，有变化才发），GGA、GSV 文本行。
+     OBSVMB / OBSVHB（Unicore N4 二进制，同步字 `AA 44 B5`，消息 ID 12 / 13；2026-11-27 起主天线 10 Hz、副天线 5 Hz），
+     GPS / BDS / GAL / GLO / QZSS 星历（EPHB，ID 106–110；2026-11-27 起每 10 s 全部发一遍，每段都有整套），GGA、GSV 文本行。
+     RTKLIB demo5（`-r unicore`）只读主天线 OBSVMB 和星历；副天线要把 ID 13 改成 12 另存一份当第二台流动站算。
   2. 基站数据：平板连 CORS 收到的 RTCM3 改正数（虚拟基站的观测和坐标），每帧一行 `$RTCM3,<十六进制>\r\n`，
      只插在接收机一条消息的末尾。
 - 拆开：用 `radar_system/tools/usb_raw_extract.py <segNN 目录>` 写出 `um982.bin`（去掉 `$RTCM3` 行后的接收机字节流）和

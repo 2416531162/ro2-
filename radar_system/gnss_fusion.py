@@ -426,6 +426,11 @@ BLEND_MAX_M = 0.3
 # 平滑接回最多用 BLEND_SPARE × 开始时的差距 / rejoin_rate_mps + 1 s；到时还没挪到：越离越远（推算一直在跑偏）就
 # 一步对齐，挪近了只是挪不进（RTK 自己在跳）就交回普通更新
 BLEND_SPARE = 1.5
+# 原地转完用 RTK 重新起算（2026-11-27 用户「每次原地转后自动用 RTK 重新起算」）：任务层报原地转结束（restart_after_pivot）后
+# 这么久内、不在喷时的第一帧可信固定解，位置直接取这帧（不按推算降权、不做离群判断），控制输出位置、航向一步对齐融合，
+# 不按 rejoin_rate_mps 慢慢挪。原地转中万向轮打滑，卫星不可信那段推算的误差不带进下一段。车头换算（IMU → 地面）不动。
+# 这么久里一直没有可信固定解就不对齐，照常接回
+PIVOT_RESTART_WINDOW_S = 3.0
 _FIXED = frozenset(('NARROW_INT',))
 _FLOAT = frozenset(('NARROW_FLOAT', 'L1_FLOAT', 'IONOFREE_FLOAT'))
 _HEADING = frozenset(('L1_INT', 'NARROW_INT', 'WIDE_INT'))
@@ -611,6 +616,10 @@ class _State:
         # 推算维持（rtk_hold_s > 0）：最近一次按 RTK 对齐接回的时刻、次数
         self.rejoin_t = -math.inf
         self.rejoins = 0
+        # 原地转完用 RTK 重新起算（PIVOT_RESTART_WINDOW_S）：最近一次起算用的哪一帧的时刻、次数、控制输出挪了多远（米）
+        self.restart_done_t = -math.inf
+        self.pivot_restarts = 0
+        self.pivot_restart_m = None
         # 平滑接回中（rejoin_rate_mps > 0）；blend_t 上一步的时刻，blend_until 时限，blend_d0 开始时离 RTK 多远
         self.blending = False
         self.blend_t = self.blend_until = -math.inf
@@ -704,9 +713,17 @@ class GnssFusion:
         self._fix2_latest = None        # 最近一帧副天线固定解（FusionConfig.secondary_*，见 GnssFix.secondary）
         # 任务层每拍告诉融合现在是否在喷（set_painting）：不在喷时控制输出航向直接对齐（见 OUTPUT_SNAP_BASELINE_M）
         self.painting = False
+        # 任务层报的最近一次原地转结束时刻（restart_after_pivot），之后第一帧可信固定解重新起算；不按观测存，历史重放时照样用
+        self.pivot_restart_t = -math.inf
 
     def set_painting(self, painting):
         self.painting = bool(painting)
+
+    def restart_after_pivot(self, t):
+        """任务层：原地转刚结束（t 与传感器同一单调时钟）。之后 PIVOT_RESTART_WINDOW_S 内、不在喷时的第一帧可信固定解
+        重新起算位置，控制输出一步对齐（见 PIVOT_RESTART_WINDOW_S）。"""
+        if isinstance(t, (int, float)) and math.isfinite(t):
+            self.pivot_restart_t = float(t)
 
     def switch_config(self, config: FusionConfig):
         """换一套配置（单天线 / 双天线：天线杠杆臂差 0.41 m）：滤波状态、历史、标定统计全部重来，本地坐标原点和
@@ -1678,6 +1695,13 @@ class GnssFusion:
         # 卫星可信而轮速或 IMU 断着：推算没有信息，不拿它给卫星降权（互检降权、离群放大都不做），位置直接跟卫星
         direct = trusted and (sample.t-s.wheel_t > cfg.sensor_timeout_s or s.imu_mismatch
                               or sample.t-s.imu_valid_t > cfg.sensor_timeout_s)
+        # 原地转完的第一帧可信固定解：位置直接取它（同上面 direct），下面再把控制输出一步对齐（PIVOT_RESTART_WINDOW_S）
+        restart = (trusted and s.position_ready and not self.painting
+                   and self.pivot_restart_t > s.restart_done_t
+                   and 0.0 <= sample.t - self.pivot_restart_t <= PIVOT_RESTART_WINDOW_S)
+        if restart:
+            direct = True
+            s.blending = False
         # 单天线（course_init_distance_m > 0）起步、车头还没定：推算不知道车往哪走，固定解和它对不上不算离群，位置直接跟
         # 固定解，按行驶轨迹定车头才不会被离群判断打断（车头朝哪都一样定得出来）
         direct = direct or (sample.sol in _FIXED and not s.yaw_ready and cfg.course_init_distance_m > 0)
@@ -1807,6 +1831,16 @@ class GnssFusion:
             self._observe((0., 1., lx, 0.), xy[1]-s.y-ly, rn, gate=False, update_attitude=False)
         s.fix_t, s.fix_reason = sample.t, ''
         s.position_quality = 'RTK_FIXED' if fixed else 'RTK_FLOAT'
+        if restart:
+            # 原地转完用 RTK 重新起算：控制输出位置、航向一步对齐融合（航向这时可信、不在喷，本来也直接对齐），不再慢慢接回
+            s.restart_done_t = sample.t
+            s.pivot_restarts += 1
+            if cfg.continuous_output and s.output_ready:
+                s.pivot_restart_m = math.hypot(s.x - s.output_x, s.y - s.output_y)
+                s.output_x, s.output_y, s.output_yaw = s.x, s.y, s.yaw
+                s.output_rejoining = False
+            else:
+                s.pivot_restart_m = 0.0
         if fixed:
             s.fixed_t = sample.t
             s.hold_distance = s.hold_turn = s.motion_error = 0.0
@@ -2316,6 +2350,8 @@ class GnssFusion:
                          'position_outliers': s.fix_rejected},
             'position_resets': s.resets,
             'rtk_rejoins': s.rejoins,
+            'pivot_restarts': s.pivot_restarts,
+            'pivot_restart_m': None if s.pivot_restart_m is None else round(s.pivot_restart_m, 4),
             'dual_antenna': self._dual.status(),
             'secondary_position': {'active': s.ant2_active, 'offset_m': [round(v, 4) for v in s.ant2_offset],
                                    'samples': s.ant2_n, 'uses': s.ant2_uses},

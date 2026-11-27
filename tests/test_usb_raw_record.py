@@ -3,7 +3,7 @@
 """平板 USB 线原始字节记录（2026-11-26 用户：先加上记录，基站数据由平板转给车）。
 
 - 平板把 CORS 改正数编成 `$RTCM3,<十六进制>` 行，只插在接收机一条消息的末尾：车端解析器只计数，车用日志、GGA 不受影响。
-- rtk_node 把 USB 线原始字节攒 0.1 s 发到 /gnss/usb_bytes；作业记录点开始前多留 120 s。
+- rtk_node 把 USB 线原始字节读到一块马上发到 /gnss/usb_bytes（11-27 起不攒 0.1 s）；作业记录点开始前多留 120 s。
 - tools/usb_raw_extract.py 把字节流拆回接收机字节和 RTCM3 二进制。
 """
 import os
@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'radar_system'))
@@ -117,25 +118,34 @@ def bare_node():
     node.stream_lock = threading.Lock()
     node.source, node.source_rx, node.usb_run_since = None, {}, None
     node.pub_usb_bytes = Pub()
-    node.usb_bytes, node.usb_bytes_since, node.usb_bytes_error = bytearray(), None, None
+    node.usb_bytes_error = None
     return node
 
 
 class RecordUsb(unittest.TestCase):
-    def test_bytes_are_batched_and_flushed_in_order(self):
+    def test_each_chunk_is_published_at_once_in_order(self):
         node = bare_node()
-        node.record_usb(b'abc', 0.00)
-        node.record_usb(b'def', 0.05)
-        self.assertEqual(node.pub_usb_bytes.msgs, [])               # 还没攒够 0.1 s
-        node.record_usb(b'ghi', 0.11)
-        self.assertEqual([bytes(m.data) for m in node.pub_usb_bytes.msgs], [b'abcdefghi'])
-        node.record_usb(b'jk', 0.12)
-        node.record_usb(b'', 0.20)                                  # 读超时（线上没数据）：攒着的发掉
-        self.assertEqual(bytes(node.pub_usb_bytes.msgs[-1].data), b'jk')
-        node.record_usb(b'', 0.30)                                  # 没有攒着的：不发空消息
-        self.assertEqual(len(node.pub_usb_bytes.msgs), 2)
-        node.record_usb(b'x' * rtk_node.USB_BYTES_MAX, 0.31)         # 攒满马上发
-        self.assertEqual(len(node.pub_usb_bytes.msgs), 3)
+        node.record_usb(b'abc')
+        self.assertEqual([bytes(m.data) for m in node.pub_usb_bytes.msgs], [b'abc'])   # 不攒：读到就发
+        node.record_usb(b'def')
+        node.record_usb(b'x' * 4096)
+        self.assertEqual([bytes(m.data) for m in node.pub_usb_bytes.msgs], [b'abc', b'def', b'x' * 4096])
+
+    def test_bridge_loop_skips_empty_reads(self):
+        node = bare_node()
+        reads = [b'ab', b'', b'cd']
+
+        class Bridge:
+            def read(self, _n):
+                if not reads:
+                    node.running = False
+                    return b''
+                return reads.pop(0)
+        node.running = True
+        node.on_serial_data = lambda *a: None
+        with mock.patch.object(rtk_node, 'watchdog'):
+            node.bridge_loop(Bridge(), 'tablet_usb')
+        self.assertEqual([bytes(m.data) for m in node.pub_usb_bytes.msgs], [b'ab', b'cd'])   # 读超时不发空消息
 
     def test_publish_error_never_reaches_the_reader(self):
         node = bare_node()
@@ -144,10 +154,8 @@ class RecordUsb(unittest.TestCase):
             def publish(self, _msg):
                 raise RuntimeError('boom')
         node.pub_usb_bytes = Broken()
-        node.record_usb(b'abc', 0.0)
-        node.record_usb(b'', 0.2)
+        node.record_usb(b'abc')
         self.assertIn('boom', node.usb_bytes_error)
-        self.assertEqual(node.usb_bytes, bytearray())
 
 
 class FakeWriter:
