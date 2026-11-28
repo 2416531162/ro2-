@@ -1164,6 +1164,11 @@ def imu_first_target(cfg, guide, target, line_yaw, dt, align_rate_deg_s, align_d
     bias = max(-lim, min(lim, -math.atan(k_e * math.copysign(excess, e))))
     desired = wrap(line_yaw - guide.offset - guide.beta - getattr(guide, 'crab', 0.0) + bias)
     lead = getattr(cfg, 'track_lag_lead', 0.0) if getattr(cfg, 'track_lag_m', 0.0) > 0.0 else 0.0
+    if lead > 0.0:
+        # 滞后角顶到上限时模型走向跟着车头一起转，超前就成了多出来的车头增益（11-28 实车助跑摆 3.7–3.9°）：
+        # |滞后角| 从上限的 50% 到 100% 超前线性退到 0
+        lag_max = cfg.track_lag_max_deg * DEG
+        lead *= max(0.0, min(1.0, (lag_max - abs(getattr(guide, 'track_lag', 0.0))) / (0.5 * lag_max)))
     if lead > 0.0 and getattr(guide, '_rel', None) is not None:
         # 走向超前（ImuFirstConfig.track_lag_*）：模型走向（相对线）= 车头 + β + 侧滑 + 滞后角，往想要的走向 bias 再多转
         # lead 倍差。滞后角跟着车头一起变，模型走向本身只随里程动，所以不是对此刻车头的正反馈
