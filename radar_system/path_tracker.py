@@ -2668,7 +2668,14 @@ class PathTracker:
                 # 助跑平滑提到 0.5；跨过线头不触发提速，正式线上稳定走过 1 m 后才升到设定值。
                 runup_to=0.
                 if self._same_straight_run(self.path._piece(max(0.,s_now)),paint_piece):
-                    v=min(v,exit_speed,self.entry_stabilize_mps if self.entry_stabilize_mps is not None else exit_speed)
+                    cap=min(exit_speed,self.entry_stabilize_mps if self.entry_stabilize_mps is not None else exit_speed)
+                    if self.entry_speed_mps is not None:
+                        # 11-28 晚：车在线头后面、车头朝着线开始作业，接入和助跑是同一条直线，原来整条都按助跑压在 0.5，
+                        # 离线头 25 m 也 0.5 走完（不提 1.5 赶路）。接入速度生效时只在离线头 approach_zone_m（不短于助跑）
+                        # 以内压到助跑速度，外面按弯前那种舒适减速（turn_decel_mps2，0.25 m/s²）收下来，线头前照旧。
+                        zone=max(cfg.approach_zone_m,self.runup_distance_m)
+                        cap=math.sqrt(cap*cap+2*cfg.turn_decel_mps2*max(0.,runup_mark-zone-s))
+                    v=min(v,cap)
             elif cfg.arc_speed_mps is not None:
                 runup_to, exit_speed = paint_piece.s0, cfg.arc_speed_mps
             if s_now < runup_to and not constant_arc:
