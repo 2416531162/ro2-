@@ -155,6 +155,15 @@ RTK_LOST_PAINT_STOP_S = 8.0
 RTK_LOST_STOP_DELAY_S = 1.0
 # 固定解更新间隔到这么久才进中断处理（用户定 500 ms）
 RTK_HOLD_WATCH_S = 0.5
+# 卫星差就缓慢降速（11-28 晚用户「卫星差降速到 0.5 m，必须缓和降速」，改上面「固定解断了不降速」那条：只管正式喷直线）：
+# 直线控制这一拍没采用卫星（没固定解、完好性判跳、质量门、跳点门都算）连续 RTK_POOR_AFTER_S，车速上限从当前车速按
+# RTK_POOR_DECEL_MPS2 往 RTK_POOR_SPEED_MPS 降（不急刹：0.8 → 0.5 m/s 约 3 s、2 m）；卫星连续采用 RTK_POOR_RELEASE_S 才按同样的
+# 斜率放回去（不忽快忽慢）。巡航本来不超过 RTK_POOR_SPEED_MPS 的不受影响。100 m 南南西线 112522（0.8 m/s）那几段误报一挂 5–18 s，
+# 车只靠 IMU 走了 4–14 m；同样的时间按 0.5 m/s 少走 37%，地面推偏也少这么多。
+RTK_POOR_SPEED_MPS = 0.5
+RTK_POOR_AFTER_S = 0.3
+RTK_POOR_RELEASE_S = 2.0
+RTK_POOR_DECEL_MPS2 = 0.1
 # 轮速这么久没更新才算过期（10-05）
 WHEEL_TIMEOUT_S = 1.0
 # 还没开喷就偏离路线不中止（10-10）：停稳 0.5 s，控制航向和融合差 ≤ 1°、位置差 ≤ 2 cm，再从最近处重新接入；

@@ -272,6 +272,12 @@ class PathConfig:
     launch_big_e_m: float = rules.LAUNCH_BIG_E_M
     launch_big_heading_deg: float = rules.LAUNCH_BIG_HEADING_DEG
     launch_big_max_deg_s: float = rules.LAUNCH_BIG_DEG_S
+    # 卫星差就缓慢降速（user_rules.RTK_POOR_*，11-28 晚）：正式喷直线时直线控制没采用卫星连续 rtk_poor_after_s，车速上限按
+    # rtk_poor_decel_mps2 往 rtk_poor_mps 降；卫星连续采用 rtk_poor_release_s 才按同样斜率放回。只有用 IMU 直线（有 guide）才生效
+    rtk_poor_mps: float = rules.RTK_POOR_SPEED_MPS
+    rtk_poor_after_s: float = rules.RTK_POOR_AFTER_S
+    rtk_poor_release_s: float = rules.RTK_POOR_RELEASE_S
+    rtk_poor_decel_mps2: float = rules.RTK_POOR_DECEL_MPS2
     # Gen5前进长直线：快速IMU航向内环、慢喷头横偏外环；基础配置关闭（纯几何调用方、测试用），Gen5 由 differential_config 打开。
     straight_imu_enabled: bool = False
     straight_min_length_m: float = 6.0
@@ -389,6 +395,7 @@ class PathConfig:
         for name in ('launch_recover_max_deg_s', 'launch_recover_accel_deg_s2',
                      'launch_release_e_m', 'launch_release_heading_deg',
                      'launch_big_e_m', 'launch_big_heading_deg', 'launch_big_max_deg_s',
+                     'rtk_poor_mps', 'rtk_poor_after_s', 'rtk_poor_release_s', 'rtk_poor_decel_mps2',
                      'turn_decel_mps2', 'turn_jerk_mps3', 'straight_min_length_m', 'straight_blend_s',
                      'straight_outer_k_e', 'straight_bias_max_deg', 'straight_offset_tau_s',
                      'straight_target_rate_deg_s', 'straight_kp', 'straight_drift_tc',
@@ -699,6 +706,7 @@ class PathTracker:
 
     def _reset_straight(self):
         self._straight_weight = 0.0
+        self._rtk_poor = dict(on=False, bad=0.0, good=0.0, cap=None)   # 卫星差就缓慢降速（_rtk_poor_limit）
         self._launch_weight = 0.0
         self._launch_armed = False
         # 两根天线对不上时选哪根（ImuFirstConfig.antenna_*）：offset 副 − 主横偏的固定差（对得上时学），n 学了几帧，
@@ -1949,6 +1957,8 @@ class PathTracker:
             sigma_lp_cm=None if self._sigma_lp is None else round(100 * self._sigma_lp, 3),
             target_rate_deg_s=math.degrees(self._straight_target_rate), aligning=aligning, baseline_ok=baseline_ok,
             rtk_gate=rtk_gate, rtk_precise=rtk_precise,
+            rtk_poor_slow=self._rtk_poor['on'],
+            rtk_poor_cap_mps=None if self._rtk_poor['cap'] is None else round(self._rtk_poor['cap'], 3),
             outer_e=guide.e, outer_e_rtk=measured, inner_wz=inner_w, legacy_wz=legacy_w, final_wz=output,
             **guide.status(), **self._antenna_status(), **self._raw_lateral_status(), **self._straight_core.status())
         return output
@@ -2431,6 +2441,36 @@ class PathTracker:
             nxt=nxt.continuation
         return limit
 
+    def _rtk_poor_limit(self, v, dt, painting):
+        """卫星差就缓慢降速（PathConfig.rtk_poor_*，user_rules.RTK_POOR_*）：正式喷直线、直线控制在用、这一拍没采用卫星
+        连续 rtk_poor_after_s 就开；开着时车速上限从当前车速按 rtk_poor_decel_mps2 往 rtk_poor_mps 降，卫星连续采用
+        rtk_poor_release_s 才关，关了上限按同样斜率放回、追上车速以后撤掉。返回限过的车速目标。"""
+        cfg, p, g = self.cfg, self._rtk_poor, self._straight_guide
+        if dt <= 0.0:
+            return v if p['cap'] is None else min(v, p['cap'])
+        # 只看拟合模式（rtk_fit，Gen5 默认）：rtk_accepted 只在拟合里按卫星门、跳点门算；逐拍修正（rtk_trim）和
+        # 卫星修正关着（imu_only）时它不更新，「没采用」不代表卫星差
+        active = bool(g is not None and g.locked and painting and self._straight_weight > 0.0 and g.cfg.rtk_fit)
+        if active and not g.rtk_accepted:
+            p['bad'] += dt
+            p['good'] = 0.0
+        else:
+            p['good'] += dt
+            p['bad'] = 0.0
+        if not p['on'] and active and p['bad'] >= cfg.rtk_poor_after_s - 1e-9:
+            p['on'] = True
+        elif p['on'] and p['good'] >= cfg.rtk_poor_release_s - 1e-9:
+            p['on'] = False
+        step = cfg.rtk_poor_decel_mps2 * dt
+        if p['on']:
+            start = max(self._v_prev, cfg.rtk_poor_mps) if p['cap'] is None else p['cap']
+            p['cap'] = max(cfg.rtk_poor_mps, start - step)
+        elif p['cap'] is not None:
+            p['cap'] += step
+            if p['cap'] >= v:
+                p['cap'] = None
+        return v if p['cap'] is None else min(v, p['cap'])
+
     def _accelerate(self, target, dt, *, smooth_decel=False):
         """提速与正常弯前降速限制加速度变化；保护和停车仍可独立收紧。"""
         if dt<=0:return min(target,self._v_prev)
@@ -2681,6 +2721,8 @@ class PathTracker:
                 if upcoming is not None:
                     a,b=upcoming;target=self._planned_paint_speed(a,b)
                     v=min(v,math.sqrt(target*target+2*cfg.decel_mps2*max(0.,a-s)))
+        # 卫星差就缓慢降速：在喷线定速之后（定速会覆盖前面的限速），弯前规划、保护限速照旧在后面
+        v = self._rtk_poor_limit(v, dt, painting)
         if self._settle is not None and paint_window is None and self._settle['blend']<cfg.launch_settle_blend_s:
             # 纠偏权重与提速使用同一交接进度，不能先提速、再等一秒才给足转向。
             a=self._settle['blend']/cfg.launch_settle_blend_s
