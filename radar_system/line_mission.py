@@ -804,6 +804,10 @@ class LineMission:
             quality = getattr(tracker, 'set_rtk_quality', None)
             if callable(quality) and self._rtk_quality is not None:
                 quality(*self._rtk_quality)
+            verified = getattr(tracker, 'set_rtk_verified', None)
+            if callable(verified) and self._rtk_quality is not None:
+                # 这帧主天线 RTK 有没有经载波相位核对过没跳（完好性 ok；不确定、跳了、没有都算没核对）：直线偏得多就快追只在核对过时开
+                verified(self._rtk_quality[0], bool(self._integrity and self._integrity.get('state') == 'ok'))
             attitude = getattr(tracker, 'set_attitude', None)
             a = getattr(self, '_attitude', None)
             if callable(attitude) and a is not None:

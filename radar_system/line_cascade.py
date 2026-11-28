@@ -268,6 +268,9 @@ class ImuFirstConfig:
     position_follow_confirm_m: float = rules.PERSIST_M
     position_follow_tau_m: float = 0.35
     position_follow_near_tau_m: float = 1.5
+    # 偏得多就快追（user_rules.FAST_FOLLOW_*）：跟位置时卫星和推算差 > fast_follow_e_m，修正每米最多 fast_follow_rate_m
+    fast_follow_e_m: float = rules.FAST_FOLLOW_E_M
+    fast_follow_rate_m: float = rules.FAST_FOLLOW_RATE_M
     fit_min_baseline_m: float = rules.HEADING_BASELINE_M[0]
     fit_max_baseline_m: float = rules.HEADING_BASELINE_M[1]
     # 跳点只挡短暂的：跳开后 jump_accept_s 内没回来、但新位置自己稳定（扣掉直线趋势后散布 ≤ rejoin_m），就认卫星，照常慢慢纠
@@ -406,7 +409,7 @@ class ImuFirstConfig:
                      'fit_prior_rate_deg', 'fit_walk_r_deg', 'fit_max_rate_deg', 'fit_start_beta_rate_deg', 'fit_runup_beta_rate_deg',
                      'persist_m', 'persist_e_m', 'position_follow_min_e_m', 'position_follow_confirm_m',
                      'jump_filter_step_m', 'jump_filter_window_m', 'persist_after_jump_m',
-                     'position_follow_tau_m', 'position_follow_near_tau_m', 'fit_anchor_sigma', 'target_accel_deg_s2',
+                     'position_follow_tau_m', 'position_follow_near_tau_m', 'fast_follow_e_m', 'fast_follow_rate_m', 'fit_anchor_sigma', 'target_accel_deg_s2',
                      'head_k_e', 'head_max_bias_deg', 'crab_prior_sigma', 'crab_max', 'crab_roll_tau_s',
                      'crab_max_roll_deg', 'crab_roll_fresh_s', 'boost_e_m', 'boost_release_e_m', 'boost_persist_m',
                      'boost_max_bias_deg', 'grass_window_m', 'grass_on_a', 'grass_off_a', 'grass_min_speed_mps',
@@ -510,6 +513,7 @@ class ImuFirstGuide:
         self._fit = None             # rtk_fit：(起点横偏, IMU 推算横移, [c, b, r, k], P, 当前这一格 [Σ路程, Σ残差, 个数, 起点, Σ∫横滚])
         self.track_lag_in = 0.0      # 跟踪器每拍给：模型走向 − IMU 车头，rad（ImuFirstConfig.track_lag_*）
         self.track_lag = 0.0         # 此刻推算、超前用的滞后角，rad（关掉时 0）
+        self.rtk_verified = False    # 这拍 RTK 经载波相位核对过没跳（调用方给）：偏得多就快追只在这时开
         self.crab = 0.0              # 此刻补的侧滑角（k × 横滚），rad；目标车头再减它（见 ImuFirstConfig.crab_*）
         self.roll = None             # 此刻用的横滚（低通、扣掉水平零点），rad；没有为空
         self.fit_e = None            # 慢速角度拟合给出的位置，和实际控制横偏分开记录
@@ -883,8 +887,13 @@ class ImuFirstGuide:
         self._position_rel, self._position_heading = rel, heading
         if self.rtk_accepted:
             tau = cfg.position_follow_tau_m if qualified else cfg.position_follow_near_tau_m
-            correction = (1.0 - math.exp(-step / tau)) * (measured - self._position_e)
+            gap = measured - self._position_e
+            correction = (1.0 - math.exp(-step / tau)) * gap
             limit = cfg.fit_rate_m * step
+            if qualified and self.rtk_verified and abs(gap) > cfg.fast_follow_e_m:
+                # 偏得多（卫星可用、同一边已确认、载波相位核对过 RTK 没跳）：快追，不等每米 1.9 cm（user_rules.FAST_FOLLOW_*）。
+                # 没核对过（不确定 / 没有完好性）照旧 fit_rate_m：σ、卫星数看不出的坏卫星不能一下把车拽走
+                limit = max(limit, cfg.fast_follow_rate_m * step)
             self._position_correction = max(-limit, min(limit, correction))
             self._position_e += self._position_correction
         return self._position_e
