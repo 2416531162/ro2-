@@ -217,6 +217,12 @@ DEADBAND_M = 0.002
 # 1 cm / 1 m → 0.5 cm / 0.5 m（11-28 用户：065412 线尾 14.4 m 卫星就超 1 cm，15.5 m 才认，离线尾只剩 1 m 来不及拉回）
 PERSIST_E_M = 0.005
 PERSIST_M = 0.5
+# 跳动也要过滤（11-28 用户「可以改，但是跳动也当真偏也要过滤」）：可信卫星横偏走 PERSIST_JUMP_WINDOW_M 就变了超过
+# PERSIST_JUMP_STEP_M 算跳了一下（11-28 六条线喷线中每 0.1 m 变化 p99 0.70、p99.9 0.90 cm；车真侧滑 0.1 m 挪 0.8 cm
+# 要 4.6° 滑移角）；跳动处前后 PERSIST_M 内开始的偏差，真偏、位置跟随都要走满 PERSIST_AFTER_JUMP_M（原来的 1 m）才认
+PERSIST_JUMP_STEP_M = 0.008
+PERSIST_JUMP_WINDOW_M = 0.1
+PERSIST_AFTER_JUMP_M = 1.0
 # 加强往回拉时车头最多偏这么多（10-11）；0.6 → 1.0°（11-28 用户）
 BOOST_MAX_BIAS_DEG = 1.0
 # 侧坡侧滑：按 横滚 × CRAB_PRIOR 补（10-11）
