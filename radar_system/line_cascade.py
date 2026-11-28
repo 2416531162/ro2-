@@ -207,7 +207,7 @@ class ImuFirstConfig:
     fit_prior_m: float = 0.005
     # 开头换算的误差：双天线测向比实际方向偏 −0.66～+0.63°（10-06 上午实测）、起步换算实测会差 0.3–0.9°（10-07）；
     # 原来按跨线带过来的误差收小（下限 0.5°），11-27 删跨线记忆后固定这么大
-    fit_prior_deg: float = 0.5
+    fit_prior_deg: float = rules.FIT_PRIOR_DEG   # 11-28 晚 0.5 → 1.0°，见 user_rules.FIT_PRIOR_DEG
     # rtk_fit 的跳点只认「短距离内突然跳开」：和 jump_window_m 以前（中间断过就取断之前）最近用过的点比，扣掉已拟合的角度，
     # 差超过 jump_m + tan(jump_slope_deg) × 两点间距才算跳。10-06 傍晚实车 B→A 三趟：掉头后基线冻结前 3–5 m，换算错
     # 0.4–0.9°，卫星和推算按距离均匀拉开，基线一好差已 3.5–4.5 cm，原来按「差 > 2 cm」判成跳点，整条线没再用卫星，偏到 18–38 cm

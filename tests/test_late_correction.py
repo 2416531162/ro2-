@@ -62,7 +62,8 @@ class StartAngle(unittest.TestCase):
         self.assertFalse(hasattr(ImuFirstGuide, 'blend_start'))
         g, _ = run(lambda s: 0.0, .1)
         self.assertAlmostEqual(math.sqrt(g._fit['P'][1][1]), math.sin(FIT.fit_prior_deg * DEG), places=4)
-        self.assertEqual(FIT.fit_prior_deg, .5)
+        import user_rules as rules
+        self.assertEqual(FIT.fit_prior_deg, rules.FIT_PRIOR_DEG)       # 11-28 晚 0.5 → 1.0°（user_rules.FIT_PRIOR_DEG）
 
 
 class UntrustedStart(unittest.TestCase):
