@@ -444,15 +444,23 @@ TRACK_LAG_M = 1.5
 # p95 cm，5.5 m 线 / 16.7 m 南北）：车体真滞后 0.3° 时 0.3° 0.46 / 0.44、0.5° 0.51 / 0.49；车体真滞后 1° 时 0.3° 1.48 / 1.39、0.5° 1.10 / 0.99。
 # 实车真是 0.3° 只差约 0.05 cm，真有 1° 好约 0.4 cm。三处照旧共用。
 TRACK_LAG_MAX_DEG = 0.5
-# 滞后强度每条线在线学（11-28 深夜用户「做一个实时学习」，每条线自己学、不跨线带）：推算用的滞后角 = g × 上面的模型滞后角，
-# g 从 1（就是上面这组 1.5 m / 0.5°）起，直线拟合（rtk_fit 的卡尔曼）多一个状态 g，回归量是模型滞后角整条线带来的横移
-# （卫星好的时候学；出弯、助跑车头摆得大时信息多，车头不动的直线上学不动、就停在 1）。学到的 g 的标准差到
-# TRACK_LAG_GAIN_USE_SIGMA 以内才用，用的时候每走 1 m 最多挪 TRACK_LAG_GAIN_RATE_M，限在 0…TRACK_LAG_GAIN_MAX。
-# 先验标准差 TRACK_LAG_GAIN_SIGMA。直线推算、目标车头超前用学到的 g；融合（按卫星位移对车头）照旧按 g = 1。
+# 滞后强度在线学（11-28 深夜用户「做一个实时学习」）：推算用的滞后角 = g × 上面的模型滞后角，g 从 1（就是上面这组 1.5 m / 0.5°）起。
+# 直线拟合采用的卫星点另喂一个小卡尔曼（修正量、角度、g），回归量是模型滞后角带来的横移：出弯、助跑车头摆得大时信息多，车头
+# 不动的直线上学不动。楼下模式不学。学到的 g 的标准差到 TRACK_LAG_GAIN_USE_SIGMA 以内才用，每走 1 m 最多挪
+# TRACK_LAG_GAIN_RATE_M，限在 0…TRACK_LAG_GAIN_MAX；先验标准差 TRACK_LAG_GAIN_SIGMA。直线推算、目标车头超前用学到的 g；
+# 融合（按卫星位移对车头）照旧按 g = 1。实录回放（16.4 m 南北 10 条 / 东西 11 条）学到南北 1.0–1.35、东西 0.1–0.8，
+# 但一条线自己的数据要到开喷后 8–13 m 才学准，那时转弯带来的滞后早没了——所以跨线带着（下面 TRACK_LAG_CARRY）。
 TRACK_LAG_LEARN = True
 TRACK_LAG_GAIN_SIGMA = 0.5
 TRACK_LAG_GAIN_MAX = 2.0
 TRACK_LAG_GAIN_USE_SIGMA = 0.25
 TRACK_LAG_GAIN_RATE_M = 0.2
+# 学到的滞后强度跨线带着（用户 11-28 深夜选「同一次作业里跨线带着」）：按线的方向轴（模 180°，北北东和南南西算一条轴）记，
+# 新的一条直线方向轴差 TRACK_LAG_CARRY_MATCH_DEG 以内就从记下的 g 起（助跑、线头直接用），不确定度每条线加
+# TRACK_LAG_CARRY_SIGMA（地面会变）。'job'：同一次作业里带，换作业清掉；'power'：开机一直带到重启（单条线的路线作业
+# 每条都是一次作业，要跨这些线带就设 'power'）；'none'：每条线自己学。都不存盘。
+TRACK_LAG_CARRY = 'job'
+TRACK_LAG_CARRY_MATCH_DEG = 15.0
+TRACK_LAG_CARRY_SIGMA = 0.1
 TRACK_LAG_LEAD = 1.0
 TRACK_LAG_LEAD_MAX_DEG = 2.0

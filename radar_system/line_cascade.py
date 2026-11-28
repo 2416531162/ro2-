@@ -346,6 +346,10 @@ class ImuFirstConfig:
     track_lag_gain_max: float = rules.TRACK_LAG_GAIN_MAX
     track_lag_gain_use_sigma: float = rules.TRACK_LAG_GAIN_USE_SIGMA
     track_lag_gain_rate_m: float = rules.TRACK_LAG_GAIN_RATE_M
+    # 跨线带着（user_rules.TRACK_LAG_CARRY_*；带多久由任务层定，见 line_mission）：guide.lag_memory 有记下这条方向轴
+    # （差 track_lag_carry_match_deg 以内）的 g 就从它起，不确定度加 track_lag_carry_sigma
+    track_lag_carry_match_deg: float = rules.TRACK_LAG_CARRY_MATCH_DEG
+    track_lag_carry_sigma: float = rules.TRACK_LAG_CARRY_SIGMA
     crab_enabled: bool = True
     crab_prior: float = rules.CRAB_PRIOR
     crab_prior_sigma: float = 0.10
@@ -438,7 +442,8 @@ class ImuFirstConfig:
             raise ValueError('track_lag_lead 必须是有限非负数')
         if type(self.track_lag_learn) is not bool:
             raise ValueError('track_lag_learn 必须是 True 或 False')
-        for name in ('track_lag_gain_sigma', 'track_lag_gain_use_sigma', 'track_lag_gain_rate_m'):
+        for name in ('track_lag_gain_sigma', 'track_lag_gain_use_sigma', 'track_lag_gain_rate_m',
+                     'track_lag_carry_match_deg', 'track_lag_carry_sigma'):
             if not (math.isfinite(getattr(self, name)) and getattr(self, name) > 0.0):
                 raise ValueError(name + ' 必须是有限正数')
         if not (math.isfinite(self.track_lag_gain_max) and self.track_lag_gain_max >= 1.0):
@@ -488,6 +493,8 @@ class ImuFirstGuide:
 
     def __init__(self, config=ImuFirstConfig()):
         self.cfg = config
+        self.lag_memory = None       # 跨线带着的滞后强度（TrackLagMemory，任务层给；None = 每条线自己学）。reset 不清
+        self.line_axis = None        # 这条直线的方向，rad（跟踪器每拍给，跨线记忆按它模 180° 找）。reset 不清
         self.reset()
 
     def reset(self):
@@ -792,9 +799,15 @@ class ImuFirstGuide:
             self.track_lag_gain = 1.0
             self._lag_est = None
             if cfg.track_lag_learn and cfg.track_lag_m > 0.0:
+                g0, var0 = 1.0, cfg.track_lag_gain_sigma ** 2
+                carried = self._lag_carried()
+                if carried is not None:
+                    # 前面同一方向轴的线学到的：从它起（助跑、线头就用上），不确定度加 track_lag_carry_sigma，不超过原先验
+                    g0, var0 = carried[0], min(var0, carried[1] + cfg.track_lag_carry_sigma ** 2)
+                    self.track_lag_gain = carried[2]
                 sa = 0.05                   # 修正量不管：起点横偏 + 推算里已经用上的滞后横移都在这里
-                self._lag_est = dict(x=[0.0, 0.0, 1.0], u=0.0, L=0.0,
-                                     P=[[sa * sa, 0.0, 0.0], [0.0, sb * sb, 0.0], [0.0, 0.0, cfg.track_lag_gain_sigma ** 2]])
+                self._lag_est = dict(x=[0.0, 0.0, g0], u=0.0, L=0.0,
+                                     P=[[sa * sa, 0.0, 0.0], [0.0, sb * sb, 0.0], [0.0, 0.0, var0]])
             self.e, self._rel, self._travel, self.innovation = measured, rel, 0.0, 0.0
             self.fit_e = measured
             self.crab = k0 * phi
@@ -1037,6 +1050,7 @@ class ImuFirstGuide:
         x[2] = max(0.0, min(cfg.track_lag_gain_max, x[2]))
         est['P'] = [[P[i][j] - k[i] * P[0][j] for j in range(3)] for i in range(3)]
         est['u'], est['L'] = hu, lam
+        self._lag_remember()
 
     def _lag_gain_step(self, step):
         """学到的 g 标准差到 track_lag_gain_use_sigma 以内才用，用上的 g 每走 1 m 最多挪 track_lag_gain_rate_m。"""
@@ -1044,7 +1058,23 @@ class ImuFirstGuide:
         if math.sqrt(max(0.0, est['P'][2][2])) > cfg.track_lag_gain_use_sigma:
             return
         dg = cfg.track_lag_gain_rate_m * step
+        before = self.track_lag_gain
         self.track_lag_gain += max(-dg, min(dg, est['x'][2] - self.track_lag_gain))
+        if self.track_lag_gain != before:
+            self._lag_remember()
+
+    def _lag_carried(self):
+        """跨线记忆里这条方向轴的 (g, 方差, 用上的 g)，没有为 None。"""
+        if self.lag_memory is None or self.line_axis is None:
+            return None
+        return self.lag_memory.lookup(self.line_axis, self.cfg.track_lag_carry_match_deg * DEG)
+
+    def _lag_remember(self):
+        if self.lag_memory is None or self.line_axis is None or self._lag_est is None:
+            return
+        est = self._lag_est
+        self.lag_memory.store(self.line_axis, self.cfg.track_lag_carry_match_deg * DEG, est['x'][2], est['P'][2][2],
+                              self.track_lag_gain)
 
     def _fit_now(self, u, ph=None):
         """卡尔曼状态（上一点）推到路程 u（这时 ∫横滚 ph，空 = 现在的）：(修正量 c, 角度 b)，含角度变化速度 r、侧滑 k。"""
@@ -1104,6 +1134,46 @@ class ImuFirstGuide:
                         math.sqrt(max(0.0, self._lag_est['P'][2][2])), 3),
                     first_roll_deg=None if self.roll is None else round(math.degrees(self.roll), 3),
                     first_poor_sky=self.poor_sky, first_poor_sky_exit=self.poor_sky_exit)
+
+
+class TrackLagMemory:
+    """跨线带着的滞后强度（user_rules.TRACK_LAG_CARRY_*）：按直线方向轴（模 180°）记 (g, 方差, 用上的 g)。纯数据，
+    任务层建、按作业 / 开机清（line_mission），跟踪器每拍交给直线 guide。"""
+
+    def __init__(self):
+        self.entries = []            # [方向轴 rad（0…π）, g, 方差, 用上的 g]
+
+    def clear(self):
+        self.entries = []
+
+    @staticmethod
+    def _axis(yaw):
+        return yaw % math.pi
+
+    def _nearest(self, yaw, match):
+        a = self._axis(yaw)
+        best, gap = None, None
+        for e in self.entries:
+            d = abs(a - e[0])
+            d = min(d, math.pi - d)
+            if d <= match and (gap is None or d < gap):
+                best, gap = e, d
+        return best
+
+    def lookup(self, yaw, match):
+        e = self._nearest(yaw, match)
+        return None if e is None else (e[1], e[2], e[3])
+
+    def store(self, yaw, match, g, var, used):
+        e = self._nearest(yaw, match)
+        if e is None:
+            self.entries.append([self._axis(yaw), g, var, used])
+        else:
+            e[1:] = [g, var, used]
+
+    def status(self):
+        return [dict(axis_deg=round(math.degrees(e[0]), 1), gain=round(e[1], 3), sigma=round(math.sqrt(max(0.0, e[2])), 3),
+                     used=round(e[3], 3)) for e in self.entries]
 
 
 class TrackLag:

@@ -1,6 +1,7 @@
 """滞后强度每条线在线学（user_rules.TRACK_LAG_LEARN / TRACK_LAG_GAIN_*，11-28 深夜用户「做一个实时学习」，每条线自己学）。
 推算用的滞后角 = g × 模型滞后角（TrackLag，1.5 m / TRACK_LAG_MAX_DEG）；g 由单独的小卡尔曼按拟合采用的卫星点学，先验 1，
-主拟合不动，学准了才慢慢用上（用上之前和固定模型一模一样）。
+主拟合不动，学准了才慢慢用上（用上之前和固定模型一模一样）。用户又选了「同一次作业里跨线带着」（TRACK_LAG_CARRY）：
+同一方向轴的下一条线从学到的 g 起。
 开环：车头按助跑那样 ±2° 来回摆，真走向 = 车头 + g_真 × 模型滞后角，卫星 1 mm 噪声；看学到的 g 和推算准不准。"""
 from dataclasses import replace
 import math
@@ -12,7 +13,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'radar_system'), str(ROOT)]
 import user_rules as rules
-from line_cascade import ImuFirstConfig, ImuFirstGuide, TrackLag
+from types import SimpleNamespace as NS
+from unittest import mock
+import line_mission
+from line_cascade import ImuFirstConfig, ImuFirstGuide, TrackLag, TrackLagMemory
 from path_tracker import PathConfig, differential_config
 
 DEG = math.pi / 180.0
@@ -21,10 +25,13 @@ CFG = differential_config(PathConfig()).straight_imu_first
 
 
 def swing_line(g_true, learn=True, amp_deg=2.0, period_m=6.0, metres=14.0, v=.5, noise_m=.001, seed=1, poor_sky=False,
-               **cfg_kw):
-    """返回 (guide, [(路程, 真横偏, 推算横偏)])。poor_sky：一开始就在楼下模式；cfg_kw 改 ImuFirstConfig。"""
+               guide=None, memory=None, axis=0.0, **cfg_kw):
+    """返回 (guide, [(路程, 真横偏, 推算横偏)])。poor_sky：一开始就在楼下模式；cfg_kw 改 ImuFirstConfig；
+    guide：接着用这个 guide（换线：先 reset）；memory / axis：跨线记忆和这条线的方向。"""
     cfg = replace(CFG, track_lag_learn=learn, **cfg_kw)
-    g = ImuFirstGuide(cfg)
+    g = ImuFirstGuide(cfg) if guide is None else guide
+    g.reset()
+    g.lag_memory, g.line_axis = memory, axis
     g.offset, g.offset_n, g.locked = 0.0, 50, True
     g.poor_sky = poor_sky
     lag, rng = TrackLag(), random.Random(seed)
@@ -155,6 +162,88 @@ class Learn(unittest.TestCase):
         self.assertEqual(g.track_lag_gain, 1.0)
         self.assertIsNone(g.status()['first_track_lag_gain_fit'])
         self.assertAlmostEqual(g.track_lag, g.track_lag_in, places=15)
+
+
+
+def head_error(out, metres=4.0):
+    return max(abs(est - e) for s, e, est in out if s <= metres)
+
+
+class Carry(unittest.TestCase):
+    """同一块地跨线带着（user_rules.TRACK_LAG_CARRY，用户 11-28 深夜选「同一次作业里跨线带着」）。"""
+
+    def test_memory_matches_the_line_axis(self):
+        m = TrackLagMemory()
+        m.store(math.radians(19.0), math.radians(15.0), .3, .01, .3)
+        self.assertEqual(m.lookup(math.radians(199.0), math.radians(15.0))[0], .3)      # 北北东 / 南南西同一条轴
+        self.assertEqual(m.lookup(math.radians(30.0), math.radians(15.0))[0], .3)
+        self.assertIsNone(m.lookup(math.radians(109.0), math.radians(15.0)))             # 垂直的东西线另记
+        m.store(math.radians(109.0), math.radians(15.0), 1.2, .02, 1.2)
+        m.store(math.radians(25.0), math.radians(15.0), .4, .005, .35)                  # 同一轴：更新，不另加
+        self.assertEqual(len(m.entries), 2)
+        self.assertEqual(m.lookup(math.radians(10.0), math.radians(15.0)), (.4, .005, .35))
+        m.clear()
+        self.assertIsNone(m.lookup(0.0, math.radians(15.0)))
+
+    def test_next_line_on_the_same_axis_starts_from_what_was_learned(self):
+        mem = TrackLagMemory()
+        g, _ = swing_line(0.0, memory=mem, axis=math.radians(19.0))
+        learned = g.track_lag_gain
+        self.assertLess(learned, .2)
+        # 掉头回来（南南西）：助跑一开始就用学到的
+        g, _ = swing_line(0.0, guide=g, memory=mem, axis=math.radians(199.0), metres=.05)
+        self.assertAlmostEqual(g.track_lag_gain, learned, places=9)
+        prior = math.sqrt(mem.entries[0][2] + CFG.track_lag_carry_sigma ** 2)
+        self.assertLessEqual(g.status()['first_track_lag_gain_sigma'], prior + 1e-3)
+        # 垂直的线从 1 起
+        g, _ = swing_line(0.0, guide=g, memory=mem, axis=math.radians(109.0), metres=.05)
+        self.assertEqual(g.track_lag_gain, 1.0)
+
+    def test_carry_makes_the_next_line_head_better(self):
+        for g_true in (0.0, 2.0):
+            with self.subTest(g_true=g_true):
+                mem = TrackLagMemory()
+                g, _ = swing_line(g_true, memory=mem)
+                _, carried = swing_line(g_true, guide=g, memory=mem, seed=2)
+                _, alone = swing_line(g_true, seed=2)
+                self.assertLess(head_error(carried), .5 * head_error(alone))
+
+    def test_carry_on_matching_ground_changes_nothing_much(self):
+        mem = TrackLagMemory()
+        g, _ = swing_line(1.0, memory=mem)
+        _, carried = swing_line(1.0, guide=g, memory=mem, seed=2)
+        _, alone = swing_line(1.0, seed=2)
+        self.assertLess(abs(head_error(carried) - head_error(alone)), .0005)
+
+
+class Scope(unittest.TestCase):
+    """任务层多久清一次（line_mission.LineMission._lag_memory_now）。"""
+
+    def mission(self, job):
+        return NS(operations=NS(record=None if job is None else dict(id=job)), _lag_memory=TrackLagMemory(),
+                  _lag_memory_job='j1')
+
+    def test_job_scope_clears_when_the_job_changes(self):
+        m = self.mission('j1')
+        m._lag_memory.store(0.0, 1.0, .3, .01, .3)
+        with mock.patch.object(rules, 'TRACK_LAG_CARRY', 'job'):
+            self.assertIs(line_mission.LineMission._lag_memory_now(m), m._lag_memory)
+            self.assertEqual(len(m._lag_memory.entries), 1)                  # 同一次作业：留着
+            m.operations.record = dict(id='j2')
+            line_mission.LineMission._lag_memory_now(m)
+            self.assertEqual(m._lag_memory.entries, [])                      # 换作业：清掉
+
+    def test_power_scope_keeps_across_jobs_and_none_gives_nothing(self):
+        m = self.mission('j1')
+        m._lag_memory.store(0.0, 1.0, .3, .01, .3)
+        with mock.patch.object(rules, 'TRACK_LAG_CARRY', 'power'):
+            m.operations.record = dict(id='j2')
+            self.assertEqual(len(line_mission.LineMission._lag_memory_now(m).entries), 1)
+        with mock.patch.object(rules, 'TRACK_LAG_CARRY', 'none'):
+            self.assertIsNone(line_mission.LineMission._lag_memory_now(m))
+
+    def test_default_is_per_job(self):
+        self.assertEqual(rules.TRACK_LAG_CARRY, 'job')
 
 
 if __name__ == '__main__':

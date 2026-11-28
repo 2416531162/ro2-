@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import route_plan
-from line_cascade import REASON_TEXT
+from line_cascade import REASON_TEXT, TrackLagMemory
 from path_tracker import DIFF_REVERSE_MPS, DIFF_SETTLE_S, PathConfig, PivotRebound, SectionTracker, differential_config
 from route_operations import RouteOperations
 from rtk_hold_budget import DegradedSpeedLimiter
@@ -265,6 +265,11 @@ class LineMission:
         self._rtk_quality = None        # 最近一帧主天线定位 (测量时刻, σ m, 卫星数, 两天线距离误差 m, 固定解)：直线卫星纠偏只在合格时用
         self._fix2 = None               # 最近一帧副天线 (测量时刻, 本地 x, y, 固定解, 两天线标称距离 m)：两根对不上时直线选天线用
         self._pivot_rebound = PivotRebound()    # 原地转停下后的车头回弹补偿，按左 / 右转各学一个（跨作业保留）
+        # 直线走向滞后强度跨线带着（user_rules.TRACK_LAG_CARRY：'job' 换作业清、'power' 带到重启、'none' 不带），按方向轴记
+        if rules.TRACK_LAG_CARRY not in ('job', 'power', 'none'):
+            raise ValueError("user_rules.TRACK_LAG_CARRY 必须是 'job' / 'power' / 'none'")
+        self._lag_memory = TrackLagMemory()
+        self._lag_memory_job = None
         self._fix2_t = None             # 副天线最近一次固定解的时刻
         self._usable_since = None       # 暂停中定位从什么时候起一直可用（自动继续用）
         self._resume_failed = None      # 自动继续时起步检查没过的原因代码（报给操作员）
@@ -792,6 +797,17 @@ class LineMission:
         ok = self.tracker.start(pose)
         return ok, '继续' if ok else REASON_TEXT.get(self.tracker.st.reason, self.tracker.st.reason)
 
+    def _lag_memory_now(self):
+        """给直线的滞后强度跨线记忆（user_rules.TRACK_LAG_CARRY）：'none' 不给；'job' 换了作业（作业记录的 id 变了）先清掉。"""
+        if rules.TRACK_LAG_CARRY == 'none':
+            return None
+        if rules.TRACK_LAG_CARRY == 'job':
+            job = (self.operations.record or {}).get('id') if self.operations is not None else None
+            if job != self._lag_memory_job:
+                self._lag_memory.clear()
+                self._lag_memory_job = job
+        return self._lag_memory
+
     def _sync_imu(self, tracker, now):
         """IMU 航向内环要此刻的时钟、最近一帧 IMU（与 IMU 回调、融合同一个单调时钟）和融合用的天线杠杆臂
         （航向跳变时按 IMU 航向改算位置）；别的控制器没有 sync。"""
@@ -808,6 +824,9 @@ class LineMission:
             if callable(verified) and self._rtk_quality is not None:
                 # 这帧主天线 RTK 有没有经载波相位核对过没跳（完好性 ok；不确定、跳了、没有都算没核对）：直线偏得多就快追只在核对过时开
                 verified(self._rtk_quality[0], bool(self._integrity and self._integrity.get('state') == 'ok'))
+            lag = getattr(tracker, 'set_lag_memory', None)
+            if callable(lag):
+                lag(self._lag_memory_now())
             attitude = getattr(tracker, 'set_attitude', None)
             a = getattr(self, '_attitude', None)
             if callable(attitude) and a is not None:
@@ -1401,6 +1420,7 @@ class LineMission:
         return _json_safe(dict(phase=self.phase, message=self.message, cruise=self.cruise, pose=pose,
                                antenna_mode=self.antenna_mode, orient=orient, gnss_latency=self._latency.status(),
                                tracker=self.tracker.status(), task=self.task, rtk_integrity=self._integrity,
+                               track_lag_memory=self._lag_memory.status(),
                                origin=self._origin(), antenna=self._antenna_status(), route=self._route_status(),
                                route_limits=dict(min_radius=round(self.min_route_radius, 3),
                                                  max_points=route_plan.MAX_POINTS, max_laps=route_plan.MAX_LAPS,
