@@ -444,5 +444,11 @@ TRACK_LAG_M = 1.5
 # p95 cm，5.5 m 线 / 16.7 m 南北）：车体真滞后 0.3° 时 0.3° 0.46 / 0.44、0.5° 0.51 / 0.49；车体真滞后 1° 时 0.3° 1.48 / 1.39、0.5° 1.10 / 0.99。
 # 实车真是 0.3° 只差约 0.05 cm，真有 1° 好约 0.4 cm。三处照旧共用。
 TRACK_LAG_MAX_DEG = 0.5
+# 走向滞后上限手动改（11-28 深夜用户「固定 0.5，app 地图状态栏显示实时的滞后，更多支持自己手动修改」）：app 发 route
+# track_lag（max_deg），车存在 route 状态同一目录的 track_lag.json，重启照旧用；只许 TRACK_LAG_MANUAL_MIN_DEG…MAX_DEG。
+# 没作业时改了马上生效（融合、直线推算、超前三处一起），作业中（含暂停）改了等这次作业结束再生效。没存过就用 TRACK_LAG_MAX_DEG。
+# app 地图状态栏显示此刻的模型滞后角（line.track_lag.deg）和在用的上限。
+TRACK_LAG_MANUAL_MIN_DEG = 0.1
+TRACK_LAG_MANUAL_MAX_DEG = 1.0
 TRACK_LAG_LEAD = 1.0
 TRACK_LAG_LEAD_MAX_DEG = 2.0

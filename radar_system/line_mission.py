@@ -250,6 +250,11 @@ class LineMission:
         self.nozzle = route_plan.nozzle_point(nozzle_x)
         self.nozzle_x = self.nozzle[0]
         self.state_path, self.log_dir, self.route_path = state_path, log_dir, route_path
+        # 走向滞后上限（user_rules.TRACK_LAG_MANUAL_*）：app 手动改的存在 track_lag.json；used 是正在用的，saved 是存的
+        # （作业中改了先存着，作业结束再换上，见 _apply_track_lag）
+        self._track_lag_path = os.path.join(os.path.dirname(state_path), 'track_lag.json') if state_path else None
+        self._track_lag_used = rules.TRACK_LAG_MAX_DEG
+        self._track_lag_saved = self._load_track_lag()
         self.task = 'line'              # 当前（或最近一次）任务：route；还没跑过报 'line'（遥测原样，App 只认 'route'）
         self.route = None               # route_plan.RouteSpec，路点存经纬度
         self.route_rev = 0
@@ -292,6 +297,7 @@ class LineMission:
         self._load_route()
         self.last_motion_mode = None
         self.operations = RouteOperations(self)
+        self._apply_track_lag()         # 存着的走向滞后上限开机就换上（有暂停着的作业就等它结束）
 
     # ---- 传感器输入 ----
     def on_gnss(self, m):
@@ -480,6 +486,77 @@ class LineMission:
         except (TypeError, OSError, ValueError, AttributeError):
             return {}
 
+    def _load_track_lag(self):
+        """存着的走向滞后上限（度）；没存、读不了、不在 TRACK_LAG_MANUAL_* 范围里就用 user_rules.TRACK_LAG_MAX_DEG。"""
+        try:
+            with open(self._track_lag_path, encoding='utf-8') as fh:
+                value = float(json.load(fh)['max_deg'])
+            if math.isfinite(value) and rules.TRACK_LAG_MANUAL_MIN_DEG <= value <= rules.TRACK_LAG_MANUAL_MAX_DEG:
+                return value
+        except (TypeError, OSError, ValueError, KeyError, AttributeError):
+            pass
+        return rules.TRACK_LAG_MAX_DEG
+
+    def _job_idle(self):
+        return self.phase == 'IDLE' and not getattr(self.operations, 'held', False)
+
+    def _apply_track_lag(self):
+        """存着的走向滞后上限和正在用的不一样、而且没有作业（含暂停着的）时换上：之后的作业（path_cfg 的直线 IMU 配置，
+        直线推算和超前）和融合（按卫星位移对车头）一起用它。"""
+        value = self._track_lag_saved
+        if value == self._track_lag_used or not self._job_idle():
+            return False
+        first = getattr(self.path_cfg, 'straight_imu_first', None)
+        if first is not None:
+            self.path_cfg = dataclasses.replace(self.path_cfg,
+                                                straight_imu_first=dataclasses.replace(first, track_lag_max_deg=value))
+        for mode, config in list(self._antenna_configs.items()):
+            if config is not None and hasattr(config, 'track_lag_max_deg'):
+                self._antenna_configs[mode] = dataclasses.replace(config, track_lag_max_deg=value)
+        config = getattr(self.fusion, 'config', None)
+        if config is not None and hasattr(config, 'track_lag_max_deg'):
+            self.fusion.config = dataclasses.replace(config, track_lag_max_deg=value)
+        self._track_lag_used = value
+        return True
+
+    def _set_track_lag(self, cmd):
+        """app 手动改走向滞后上限（route_track_lag，max_deg 度）：存盘，没作业就马上换上。"""
+        try:
+            value = float(cmd.get('max_deg'))
+        except (TypeError, ValueError):
+            return False, '滞后上限必须是数字'
+        lo, hi = rules.TRACK_LAG_MANUAL_MIN_DEG, rules.TRACK_LAG_MANUAL_MAX_DEG
+        if not (math.isfinite(value) and lo - 1e-9 <= value <= hi + 1e-9):
+            return False, '滞后上限要在 %.1f–%.1f° 之间' % (lo, hi)
+        value = round(value, 2)
+        if self._track_lag_path:
+            try:
+                os.makedirs(os.path.dirname(self._track_lag_path) or '.', exist_ok=True)
+                tmp = self._track_lag_path + '.tmp'
+                with open(tmp, 'w', encoding='utf-8') as fh:
+                    json.dump(dict(max_deg=value, saved=time.strftime('%Y-%m-%d %H:%M:%S')), fh)
+                os.replace(tmp, self._track_lag_path)
+            except OSError as exc:
+                return False, '滞后上限存不下：%s' % exc
+        self._track_lag_saved = value
+        if self._apply_track_lag() or value == self._track_lag_used:
+            return True, '走向滞后上限 %.2f°，已生效' % value
+        return True, '走向滞后上限 %.2f°，这次作业结束后生效' % value
+
+    def _track_lag_status(self):
+        """app 地图状态栏：此刻的模型滞后角（作业中按跟踪器的，不在作业按融合的，度）、正在用的上限、存着的上限、可改范围。"""
+        deg = None
+        lag = getattr(self.tracker, '_track_lag', None)
+        if self.phase != 'IDLE' and lag is not None and hasattr(lag, 'lag'):
+            deg = math.degrees(lag.lag)
+        else:
+            reader = getattr(self.fusion, 'track_lag_deg', None)
+            if callable(reader):
+                deg = reader()
+        return dict(deg=None if deg is None else round(deg, 2), max_deg=self._track_lag_used,
+                    saved_max_deg=self._track_lag_saved, follow_m=rules.TRACK_LAG_M,
+                    min_deg=rules.TRACK_LAG_MANUAL_MIN_DEG, max_allowed_deg=rules.TRACK_LAG_MANUAL_MAX_DEG)
+
     def _save_latency(self, before):
         """换上的延迟变了 1 ms 以上就存一下（这一路天线模式的）；存不下只是重启后从头估，不影响开车。"""
         value = self._latency.value
@@ -506,6 +583,8 @@ class LineMission:
             except (ValueError,TypeError,KeyError,OSError) as exc:return False,str(exc)
         if kind == 'route_imu_hold':
             return self._start_imu_hold_test(cmd, now)
+        if kind == 'route_track_lag':
+            return self._set_track_lag(cmd)
         if kind == 'route_orient':
             return self._begin_orient(None, now)
         if kind in ('route_start', 'route_start_current') and self._needs_orient(cmd, now):
@@ -1115,6 +1194,7 @@ class LineMission:
         """返回 (vx, wz, select)。select=True/False 表示节点要调用 /motion/navigation，None 不动。
         除急停外的停车都渐停（SOFT_STOP_DECEL_MPS2）：没停下前不交还控制权，节点看 braking 照常下发。"""
         dt = CONTROL_DT if self._last_tick is None else max(0.0, min(0.2, now - self._last_tick))
+        self._apply_track_lag()      # 作业中改的滞后上限，作业结束（回到 IDLE、没暂停着的）再换上
         vx, wz, select = self._tick(now, motion_mode)
         vx, wz = self._limit_decel(now, motion_mode, vx, wz, dt)
         self._check_paint_output_speed(vx)
@@ -1401,6 +1481,7 @@ class LineMission:
         return _json_safe(dict(phase=self.phase, message=self.message, cruise=self.cruise, pose=pose,
                                antenna_mode=self.antenna_mode, orient=orient, gnss_latency=self._latency.status(),
                                tracker=self.tracker.status(), task=self.task, rtk_integrity=self._integrity,
+                               track_lag=self._track_lag_status(),
                                origin=self._origin(), antenna=self._antenna_status(), route=self._route_status(),
                                route_limits=dict(min_radius=round(self.min_route_radius, 3),
                                                  max_points=route_plan.MAX_POINTS, max_laps=route_plan.MAX_LAPS,

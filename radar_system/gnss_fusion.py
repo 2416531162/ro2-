@@ -1989,6 +1989,13 @@ class GnssFusion:
                     c, sn = math.cos(s.yaw), math.sin(s.yaw)
                     s.x, s.y = xy[0] - (c*ax - sn*ay), xy[1] - (sn*ax + c*ay)
 
+    def track_lag_deg(self):
+        """融合里此刻的模型滞后角（走向 − 车头），度；没开或还没算过为 None。只读，给 app 显示。"""
+        lag = getattr(self._s, 'track_lag', None)
+        if self.config.track_lag_m <= 0 or lag is None:
+            return None
+        return math.degrees(lag[2])
+
     def _track_lag_step(self):
         """走向滞后（FusionConfig.track_lag_m，user_rules.TRACK_LAG_*）：模型走向按里程 track_lag_m 一阶跟上 IMU 航向角，
         |走向 − 车头| ≤ track_lag_max_deg；原地转、倒车不放松。每次按卫星位移对车头时更新一次，返回这次推算这一段用的滞后角

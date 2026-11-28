@@ -171,8 +171,10 @@ SPEED_TIERS = ('low', 'med', 'high')
 # line 只剩 stop（停止任何任务）；A→B 定点画线的 mark / start / clear 2026-11-22 删了（App 不发）
 LINE_ACTIONS = ('stop',)
 # orient：单天线定车头（车往前直走约半米，按行驶轨迹定出车头后停下，line_mission._begin_orient）
+# track_lag：手动改走向滞后上限 max_deg（度，user_rules.TRACK_LAG_MANUAL_*；车存盘，没作业马上生效、作业中等结束）
 ROUTE_ACTIONS = ('set', 'start', 'start_current', 'clear', 'pause', 'preview', 'resume', 'rework', 'field_start', 'imu_hold', 'end', 'speed',
-                 'orient')
+                 'orient', 'track_lag')
+TRACK_LAG_LIMITS_DEG = (0.1, 1.0)      # 同 user_rules.TRACK_LAG_MANUAL_MIN_DEG / MAX_DEG（这里不 clamp，超出直接拒绝）
 STRAIGHT_ACTIONS = ('go', 'stop')
 NETWORK_MODES = ('hotspot', 'client')     # 车自己发热点 / 连现场 WiFi（car_network.py）
 RTK_STALE_S = 2.0      # /gnss/status 2 Hz
@@ -298,6 +300,11 @@ def parse_command(text):
         if action not in ROUTE_ACTIONS:
             raise CommandError('route.action 必须是 ' + '/'.join(ROUTE_ACTIONS))
         out['action'] = action
+        if action == 'track_lag':
+            if not isinstance(msg.get('id'), str) or not 1 <= len(msg['id']) <= 32:
+                raise CommandError('改滞后上限需要有效指令 id')
+            lo, hi = TRACK_LAG_LIMITS_DEG
+            out['max_deg'] = _route_distance(msg.get('max_deg'), 'max_deg', lo, hi)
         if action=='field_start':
             token=msg.get('preview_token')
             if not isinstance(token,str) or not 1<=len(token)<=80:raise CommandError('缺少规划标识')
@@ -613,7 +620,17 @@ def line_telemetry(line, now):
         # 定位跳动（地图上标出来）：编号、本地坐标、经纬度、最大差值 m、向左分量、持续 s、距今 s
         'rtk_events': [{k: e.get(k) for k in ('id', 'x', 'y', 'lat', 'lon', 'd', 'left', 'dur', 'age_s')}
                        for e in (ln.get('rtk_events') or []) if isinstance(e, dict)],
+        # 走向滞后（地图状态栏）：deg 此刻的模型滞后角（走向 − 车头，度，没算过为 None）、max_deg 正在用的上限、
+        # saved_max_deg 存着的（和 max_deg 不同 = 作业结束后换上）、follow_m 跟上距离、min_deg / max_allowed_deg 可改范围；旧车端没有为 None
+        'track_lag': _line_track_lag(ln.get('track_lag')),
     }
+
+
+def _line_track_lag(t):
+    if not isinstance(t, dict) or _num(t.get('max_deg')) is None:
+        return None
+    return {'deg': _num(t.get('deg'), 2), 'max_deg': _num(t.get('max_deg')), 'saved_max_deg': _num(t.get('saved_max_deg')),
+            'follow_m': _num(t.get('follow_m')), 'min_deg': _num(t.get('min_deg')), 'max_allowed_deg': _num(t.get('max_allowed_deg'))}
 
 
 def _line_attitude(a):

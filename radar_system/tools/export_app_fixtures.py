@@ -136,7 +136,10 @@ def sample_route_line(now=100.0):
             'attitude': {'roll_deg': 1.25, 'pitch_deg': -2.4, 'yaw_deg': 12.6, 'source': 'imu_madgwick'},
             # 倾斜补偿：天线高 0.40 m，按上面的姿态天线比平地时往后 1.72 cm、往右 0.88 cm（车体系前、左为正）
             'tilt': {'height_m': 0.4, 'active': True, 'reason': None, 'roll_deg': 1.25, 'pitch_deg': -2.4,
-                     'forward_m': -0.0172, 'left_m': -0.0088}}
+                     'forward_m': -0.0172, 'left_m': -0.0088},
+            # 走向滞后（地图状态栏）：此刻模型滞后角 0.31°、正在用的上限 0.5°；app 刚改成 0.7°，这次作业结束后换上
+            'track_lag': {'deg': 0.3137, 'max_deg': 0.5, 'saved_max_deg': 0.7, 'follow_m': 1.5, 'min_deg': 0.1,
+                          'max_allowed_deg': 1.0}}
 
 
 def route_geometry_cases():
