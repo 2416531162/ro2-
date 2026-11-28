@@ -207,16 +207,18 @@ HEAD_MAX_BIAS_DEG = 1.0
 HEAD_M = 3.0
 HEAD_BLEND_M = 2.0
 K_E = 0.8
-MAX_BIAS_DEG = 0.6
+# 0.6 → 1.0°（11-28 用户「车头最多偏 0.6° 放宽到1度」，和下面 BOOST_MAX_BIAS_DEG 一起）
+MAX_BIAS_DEG = 1.0
 # 死区：喷线时不要（11-21 去死区）；线头段和助跑 2 mm
 PAINT_DEADBAND_M = 0.0
 DEADBAND_M = 0.002
-# 一直偏在一边：可信卫星在同一边超过 1 cm、持续走 1 m 就当真偏（10-07）；位置跟上去、往回拉加强（10-11），
+# 一直偏在一边：可信卫星在同一边超过 PERSIST_E_M、持续走 PERSIST_M 就当真偏（10-07）；位置跟上去、往回拉加强（10-11），
 # 三处（persist_*、position_follow_*、boost_*）用同一对门槛
-PERSIST_E_M = 0.01
-PERSIST_M = 1.0
-# 加强往回拉时车头最多偏这么多（10-11）
-BOOST_MAX_BIAS_DEG = 0.6
+# 1 cm / 1 m → 0.5 cm / 0.5 m（11-28 用户：065412 线尾 14.4 m 卫星就超 1 cm，15.5 m 才认，离线尾只剩 1 m 来不及拉回）
+PERSIST_E_M = 0.005
+PERSIST_M = 0.5
+# 加强往回拉时车头最多偏这么多（10-11）；0.6 → 1.0°（11-28 用户）
+BOOST_MAX_BIAS_DEG = 1.0
 # 侧坡侧滑：按 横滚 × CRAB_PRIOR 补（10-11）
 CRAB_PRIOR = -0.16
 # 草地模式：两轮电流（最近 2 m 中位数）≥ 5 A 进、≤ 4 A 退，车速 ≥ 0.4 m/s 才判（11-21）
@@ -250,6 +252,8 @@ POOR_SKY_SIGMA_M = 0.020
 POOR_SKY_BETA_RATE_DEG = 0.08
 POOR_SKY_EXIT_DEG = 0.6
 POOR_SKY_EXIT_E_M = 0.06
+# 上面「走满 1 m」：原来借 PERSIST_M，11-28 PERSIST_M 改 0.5 m 时楼下出口不跟着改，单列
+POOR_SKY_EXIT_M = 1.0
 # 楼下模式出口门槛，卫星横偏是两根天线原始解（两根差 ≤ STRAIGHT_RAW_PAIR_M 才用，PathTracker._straight_raw_lateral）时
 # （11-27 用户「把楼下模式的退出门槛从 6 cm 降到 2.5 cm」）：29a2c10f 00:44:24 那条整条线判成楼下（这块场地 σ 一直
 # 1.8–1.9 cm），线头段后车自己的原始 RTK 横偏 −3–−5 cm 走了 13.6 m，拉回增益 0、只按 0.08°/m 慢修角度，偏的拉不回来；

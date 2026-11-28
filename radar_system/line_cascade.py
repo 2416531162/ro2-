@@ -373,7 +373,7 @@ class ImuFirstConfig:
     poor_sky_exit_e_m: float = rules.POOR_SKY_EXIT_E_M
     # 卫星横偏是两根天线原始解（PathTracker 原始解模式）时的出口门槛（11-27 用户，user_rules.POOR_SKY_EXIT_RAW_E_M）
     poor_sky_exit_raw_e_m: float = rules.POOR_SKY_EXIT_RAW_E_M
-    poor_sky_exit_m: float = rules.PERSIST_M
+    poor_sky_exit_m: float = rules.POOR_SKY_EXIT_M
     # 卫星横偏用原始双天线固定解（11-27 用户，user_rules.STRAIGHT_RAW_*，PathTracker._straight_raw_lateral）：
     # 两根天线各自按 IMU 参考航向换算到喷头，差 ≤ raw_pair_m 才用；对不上沿用上次的最多 raw_hold_s；
     # 一帧超过 raw_fresh_s 不新鲜。从没收到过两根天线原始解时照旧用融合位置。
