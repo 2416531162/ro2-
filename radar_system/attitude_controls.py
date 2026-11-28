@@ -5,6 +5,8 @@ import math
 import os
 import tempfile
 
+import user_rules as rules
+
 # 单天线接收机自己按杆长做倾斜补偿（line_node.single_antenna_config），车端坡度补偿不能再开，免得补两次
 SINGLE_TILT_BLOCKED = '单天线接收机自己做坡度补偿（接收机上设杆长），车端不再补'
 # HDA536T 水平零点（2026-10-11 用户：「先把横滚约 −0.57°、俯仰约 −0.55° 补偿进去，等我再一次手动清零再自动清除」）。
@@ -14,6 +16,12 @@ SINGLE_TILT_BLOCKED = '单天线接收机自己做坡度补偿（接收机上设
 # 文件还是旧零点时用反推值；用户再标定后文件写的是新值，照用（同 line_node 天线手量值换实测值）。不改车上文件，回滚即恢复
 HDA536T_ZERO_OLD_DEG = (-0.25, 0.41)
 HDA536T_ZERO_MEASURED_DEG = (-0.57, -0.55)
+# SCH16T 水平零点（2026-11-28 用户：「先默认他多了0.6度，现在更新车端补偿」）。车上 imu_zero.json 现在是横滚 −0.0117°、
+# 俯仰 −0.7270°（四向原地转标定）。11-28 卫星核对：俯仰对（差 ≤ 0.2°）；横滚扣完零点还读高（左侧抬起多了）——相邻反向
+# 直线配对 +0.65°，整圆按 RTK 高程拟合地面 +0.18°（IMU 不补向心加速度则 +0.77°），天线高 0.53 m → 喷头左右约 0.6 cm。
+# 文件还是这个零点时横滚零点加 rules.SCH16T_ROLL_ZERO_TRIM_DEG，俯仰不动；用户再标定后文件是新值，照用。不改车上文件，回滚即恢复
+SCH16T_ZERO_SAVED_DEG = (-0.0117, -0.7270)
+SCH16T_ZERO_CORRECTED_DEG = (SCH16T_ZERO_SAVED_DEG[0] + rules.SCH16T_ROLL_ZERO_TRIM_DEG, SCH16T_ZERO_SAVED_DEG[1])
 
 # 四向停稳原地旋转标定（0° → 90° → 180° → 270° → 回 360° 原朝向）参数
 SELECT_TIMEOUT_S = 2.0
@@ -519,9 +527,12 @@ class AttitudeControls:
         try:
             with open(self.zero_path, encoding='utf-8') as fh:
                 roll, pitch = self._zero_values(json.load(fh))
-            if (self.zero_path == self.default_zero_path
-                    and all(abs(v - old) < .005 for v, old in zip((roll, pitch), HDA536T_ZERO_OLD_DEG))):
-                roll, pitch = HDA536T_ZERO_MEASURED_DEG
+            if self.zero_path == self.default_zero_path:
+                for saved, used in ((HDA536T_ZERO_OLD_DEG, HDA536T_ZERO_MEASURED_DEG),
+                                    (SCH16T_ZERO_SAVED_DEG, SCH16T_ZERO_CORRECTED_DEG)):
+                    if all(abs(v - old) < .005 for v, old in zip((roll, pitch), saved)):
+                        roll, pitch = used
+                        break
             self.mission.fusion.zero_tilt(math.radians(roll), math.radians(pitch))
         except (ValueError, TypeError, OSError) as exc:
             self.zero_save_error = '已保存的 IMU 零点无法读取，请重新标定：' + str(exc)

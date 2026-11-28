@@ -236,6 +236,20 @@ class Controls(unittest.TestCase):
         f,c=restart();c.select_imu_source('imu762')
         self.assertAlmostEqual(f.tilt_status()['zero_roll_deg'],-.25);self.assertAlmostEqual(f.tilt_status()['zero_pitch_deg'],.41)
 
+    def test_sch16t_saved_zero_gets_roll_trim_until_the_user_zeroes_again(self):
+        # 11-28 用户「先默认他多了0.6度」：车上那个零点横滚再扣 0.6°，俯仰不动，文件不改；再标定后照新值
+        def restart():
+            f=gf.GnssFusion(self.f.config);c=AttitudeControls(SimpleNamespace(fusion=f),str(self.path))
+            return f,c
+        zero=Path(self.c.zero_path)
+        zero.write_text(json.dumps(dict(version=1,roll_deg=-0.011719420675633174,pitch_deg=-0.7269612470042544)))
+        f,c=restart()
+        st=f.tilt_status();self.assertTrue(st['zeroed'])
+        self.assertAlmostEqual(st['zero_roll_deg'],-.0117+.6,places=6);self.assertAlmostEqual(st['zero_pitch_deg'],-.727,places=6)
+        self.assertEqual(json.loads(zero.read_text())['roll_deg'],-0.011719420675633174)
+        zero.write_text(json.dumps(dict(version=1,roll_deg=.40,pitch_deg=-.70)))
+        f,c=restart();self.assertAlmostEqual(f.tilt_status()['zero_roll_deg'],.40);self.assertAlmostEqual(f.tilt_status()['zero_pitch_deg'],-.70)
+
     def test_reference_barrier_discards_old_observations(self):
         self.assertTrue(self.command('imu_zero')[0]);before=self.f._s.t
         self.f.add_imu(gf.ImuSample(1.2,0.,.7,.4,.3))
