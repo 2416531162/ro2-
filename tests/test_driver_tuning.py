@@ -253,6 +253,21 @@ class Protocol(unittest.TestCase):
         self.assertNotIn('drivers', app_link.build_telemetry({'oid_tuning': tuning}, now=14.0, seq=1))
         self.assertNotIn('drivers', app_link.build_telemetry({}, now=11.0, seq=1))
 
+    def test_motor_current_telemetry_only_while_fresh(self):
+        load = {'motor_a': [2.345, -2.111], 'bus_a': [1.05, None], '_rx_monotonic': 10.0}
+        drive = app_link.build_telemetry({'oid_load': load}, now=10.4, seq=1)['drive']
+        self.assertEqual(drive['motor_a'], [2.35, -2.11])
+        self.assertEqual(drive['bus_a'], [1.05, None])
+        # 超过 1 s 过期不再下发，避免旧电流停在界面上
+        stale = app_link.build_telemetry({'oid_load': load}, now=11.5, seq=1)['drive']
+        self.assertNotIn('motor_a', stale)
+        self.assertNotIn('bus_a', stale)
+        # 无效值/全空不带出
+        bad = {'motor_a': [float('nan'), None], 'bus_a': [None, None], '_rx_monotonic': 10.0}
+        empty = app_link.build_telemetry({'oid_load': bad}, now=10.2, seq=1)['drive']
+        self.assertNotIn('motor_a', empty)
+        self.assertNotIn('bus_a', empty)
+
 
 if __name__ == '__main__':
     unittest.main()
