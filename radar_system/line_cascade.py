@@ -339,11 +339,13 @@ class ImuFirstConfig:
     track_lag_lead_max_deg: float = rules.TRACK_LAG_LEAD_MAX_DEG
     # 滞后强度每条线在线学（user_rules.TRACK_LAG_LEARN / TRACK_LAG_GAIN_*，只在 rtk_fit）：推算、超前用的滞后角 = g × 模型滞后角。
     # g 由单独的小卡尔曼（修正量、角度、g；先验 g = 1 ± track_lag_gain_sigma）按拟合同样采用的卫星点学，楼下模式不学；
-    # 主拟合不动，g 的标准差到 track_lag_gain_use_sigma 以内才用，每米最多挪 track_lag_gain_rate_m，限在 0…track_lag_gain_max。
+    # 主拟合不动，g 的标准差到 track_lag_gain_use_sigma 以内才用，每米最多挪 track_lag_gain_rate_m，限在
+    # track_lag_gain_min…track_lag_gain_max（user_rules.TRACK_LAG_LEARN_MIN_DEG / MAX_DEG：滞后 0.1…1°）。
     # 用上之前和固定模型一模一样。guide.reset() 回到 1（每条线自己学）
     track_lag_learn: bool = rules.TRACK_LAG_LEARN
     track_lag_gain_sigma: float = rules.TRACK_LAG_GAIN_SIGMA
     track_lag_gain_max: float = rules.TRACK_LAG_GAIN_MAX
+    track_lag_gain_min: float = rules.TRACK_LAG_GAIN_MIN
     track_lag_gain_use_sigma: float = rules.TRACK_LAG_GAIN_USE_SIGMA
     track_lag_gain_rate_m: float = rules.TRACK_LAG_GAIN_RATE_M
     # 跨线带着（user_rules.TRACK_LAG_CARRY_*；带多久由任务层定，见 line_mission）：guide.lag_memory 有记下这条方向轴
@@ -448,6 +450,8 @@ class ImuFirstConfig:
                 raise ValueError(name + ' 必须是有限正数')
         if not (math.isfinite(self.track_lag_gain_max) and self.track_lag_gain_max >= 1.0):
             raise ValueError('track_lag_gain_max 必须是有限数且不小于 1（先验 1 要在范围里）')
+        if not (math.isfinite(self.track_lag_gain_min) and 0.0 <= self.track_lag_gain_min <= 1.0):
+            raise ValueError('track_lag_gain_min 必须在 0…1（先验 1 要在范围里）')
         if type(self.grass_enabled) is not bool:
             raise ValueError('grass_enabled 必须是 True 或 False')
         if type(self.raw_lateral) is not bool:
@@ -1047,7 +1051,7 @@ class ImuFirstGuide:
         k = [P[i][0] / s for i in range(3)]
         r = z - x[0]
         x[:] = [x[i] + k[i] * r for i in range(3)]
-        x[2] = max(0.0, min(cfg.track_lag_gain_max, x[2]))
+        x[2] = max(cfg.track_lag_gain_min, min(cfg.track_lag_gain_max, x[2]))
         est['P'] = [[P[i][j] - k[i] * P[0][j] for j in range(3)] for i in range(3)]
         est['u'], est['L'] = hu, lam
         self._lag_remember()

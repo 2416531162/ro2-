@@ -70,15 +70,34 @@ class Defaults(unittest.TestCase):
                 replace(ImuFirstConfig(), **kw)
 
 
+class Range(unittest.TestCase):
+    def test_learned_lag_stays_between_0_1_and_1_deg(self):
+        # 用户 11-28 深夜「只允许在 0.1 到 1 度里面学」：g × TRACK_LAG_MAX_DEG 在 0.1…1°
+        self.assertAlmostEqual(rules.TRACK_LAG_GAIN_MIN * rules.TRACK_LAG_MAX_DEG, .1)
+        self.assertAlmostEqual(rules.TRACK_LAG_GAIN_MAX * rules.TRACK_LAG_MAX_DEG, 1.0)
+        for g_true in (0.0, 3.0):
+            with self.subTest(g_true=g_true):
+                g, _ = swing_line(g_true)
+                deg = g.track_lag_gain * rules.TRACK_LAG_MAX_DEG
+                self.assertGreaterEqual(deg, .1 - 1e-9)
+                self.assertLessEqual(deg, 1.0 + 1e-9)
+                self.assertAlmostEqual(deg, .1 if g_true == 0.0 else 1.0, delta=.05)
+
+    def test_config_rejects_a_range_without_the_prior(self):
+        with self.assertRaises(ValueError):
+            replace(ImuFirstConfig(), track_lag_gain_min=1.2)
+
+
 class Learn(unittest.TestCase):
     def test_learns_the_strength_of_the_ground_lag(self):
         for g_true in (0.0, 0.5, 1.0, 2.0):
             with self.subTest(g_true=g_true):
                 g, out = swing_line(g_true)
                 st = g.status()
-                self.assertAlmostEqual(st['first_track_lag_gain_fit'], g_true, delta=.15)
+                want = max(g_true, rules.TRACK_LAG_GAIN_MIN)                       # 真的没有滞后也只学到 0.1°
+                self.assertAlmostEqual(st['first_track_lag_gain_fit'], want, delta=.15)
                 self.assertLess(st['first_track_lag_gain_sigma'], rules.TRACK_LAG_GAIN_USE_SIGMA)
-                self.assertAlmostEqual(g.track_lag_gain, g_true, delta=.15)          # 学准了就用上
+                self.assertAlmostEqual(g.track_lag_gain, want, delta=.15)            # 学准了就用上
                 self.assertLess(tail_error(out), .0025)
 
     def test_estimate_is_better_than_the_fixed_model_when_the_ground_differs(self):
@@ -135,15 +154,15 @@ class Learn(unittest.TestCase):
             e += d * math.sin(0.5 * (r0 + rel(s)))
             g2.update(e + rng.gauss(0.0, .001), rel(s), d, DT, (0.0, 0.0), True)
             self.assertLessEqual(abs(g2.track_lag_gain - prev), rules.TRACK_LAG_GAIN_RATE_M * d + 1e-12)
-            self.assertTrue(0.0 <= g2.track_lag_gain <= rules.TRACK_LAG_GAIN_MAX)
+            self.assertTrue(rules.TRACK_LAG_GAIN_MIN - 1e-12 <= g2.track_lag_gain <= rules.TRACK_LAG_GAIN_MAX)
             gains.append(g2.track_lag_gain)
             prev = g2.track_lag_gain
         self.assertEqual(gains[0], 1.0)                      # 一开始没把握，照旧 1
-        self.assertLess(gains[-1], .2)
+        self.assertAlmostEqual(gains[-1], rules.TRACK_LAG_GAIN_MIN, delta=.05)   # 真的没有滞后：停在 0.1°
 
     def test_each_line_learns_on_its_own(self):
         g, _ = swing_line(0.0)
-        self.assertLess(g.track_lag_gain, .2)
+        self.assertLess(g.track_lag_gain, .3)
         g.reset()
         self.assertEqual(g.track_lag_gain, 1.0)
         g.offset, g.offset_n, g.locked = 0.0, 50, True
@@ -189,7 +208,7 @@ class Carry(unittest.TestCase):
         mem = TrackLagMemory()
         g, _ = swing_line(0.0, memory=mem, axis=math.radians(19.0))
         learned = g.track_lag_gain
-        self.assertLess(learned, .2)
+        self.assertLess(learned, .3)
         # 掉头回来（南南西）：助跑一开始就用学到的
         g, _ = swing_line(0.0, guide=g, memory=mem, axis=math.radians(199.0), metres=.05)
         self.assertAlmostEqual(g.track_lag_gain, learned, places=9)
