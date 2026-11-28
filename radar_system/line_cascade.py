@@ -337,21 +337,6 @@ class ImuFirstConfig:
     track_lag_max_deg: float = rules.TRACK_LAG_MAX_DEG
     track_lag_lead: float = rules.TRACK_LAG_LEAD
     track_lag_lead_max_deg: float = rules.TRACK_LAG_LEAD_MAX_DEG
-    # 滞后强度每条线在线学（user_rules.TRACK_LAG_LEARN / TRACK_LAG_GAIN_*，只在 rtk_fit）：推算、超前用的滞后角 = g × 模型滞后角。
-    # g 由单独的小卡尔曼（修正量、角度、g；先验 g = 1 ± track_lag_gain_sigma）按拟合同样采用的卫星点学，楼下模式不学；
-    # 主拟合不动，g 的标准差到 track_lag_gain_use_sigma 以内才用，每米最多挪 track_lag_gain_rate_m，限在
-    # track_lag_gain_min…track_lag_gain_max（user_rules.TRACK_LAG_LEARN_MIN_DEG / MAX_DEG：滞后 0.1…1°）。
-    # 用上之前和固定模型一模一样。guide.reset() 回到 1（每条线自己学）
-    track_lag_learn: bool = rules.TRACK_LAG_LEARN
-    track_lag_gain_sigma: float = rules.TRACK_LAG_GAIN_SIGMA
-    track_lag_gain_max: float = rules.TRACK_LAG_GAIN_MAX
-    track_lag_gain_min: float = rules.TRACK_LAG_GAIN_MIN
-    track_lag_gain_use_sigma: float = rules.TRACK_LAG_GAIN_USE_SIGMA
-    track_lag_gain_rate_m: float = rules.TRACK_LAG_GAIN_RATE_M
-    # 跨线带着（user_rules.TRACK_LAG_CARRY_*；带多久由任务层定，见 line_mission）：guide.lag_memory 有记下这条方向轴
-    # （差 track_lag_carry_match_deg 以内）的 g 就从它起，不确定度加 track_lag_carry_sigma
-    track_lag_carry_match_deg: float = rules.TRACK_LAG_CARRY_MATCH_DEG
-    track_lag_carry_sigma: float = rules.TRACK_LAG_CARRY_SIGMA
     crab_enabled: bool = True
     crab_prior: float = rules.CRAB_PRIOR
     crab_prior_sigma: float = 0.10
@@ -442,16 +427,6 @@ class ImuFirstConfig:
                 raise ValueError(name + ' 必须是有限正数')
         if not (math.isfinite(self.track_lag_lead) and self.track_lag_lead >= 0.0):
             raise ValueError('track_lag_lead 必须是有限非负数')
-        if type(self.track_lag_learn) is not bool:
-            raise ValueError('track_lag_learn 必须是 True 或 False')
-        for name in ('track_lag_gain_sigma', 'track_lag_gain_use_sigma', 'track_lag_gain_rate_m',
-                     'track_lag_carry_match_deg', 'track_lag_carry_sigma'):
-            if not (math.isfinite(getattr(self, name)) and getattr(self, name) > 0.0):
-                raise ValueError(name + ' 必须是有限正数')
-        if not (math.isfinite(self.track_lag_gain_max) and self.track_lag_gain_max >= 1.0):
-            raise ValueError('track_lag_gain_max 必须是有限数且不小于 1（先验 1 要在范围里）')
-        if not (math.isfinite(self.track_lag_gain_min) and 0.0 <= self.track_lag_gain_min <= 1.0):
-            raise ValueError('track_lag_gain_min 必须在 0…1（先验 1 要在范围里）')
         if type(self.grass_enabled) is not bool:
             raise ValueError('grass_enabled 必须是 True 或 False')
         if type(self.raw_lateral) is not bool:
@@ -497,8 +472,6 @@ class ImuFirstGuide:
 
     def __init__(self, config=ImuFirstConfig()):
         self.cfg = config
-        self.lag_memory = None       # 跨线带着的滞后强度（TrackLagMemory，任务层给；None = 每条线自己学）。reset 不清
-        self.line_axis = None        # 这条直线的方向，rad（跟踪器每拍给，跨线记忆按它模 180° 找）。reset 不清
         self.reset()
 
     def reset(self):
@@ -537,11 +510,9 @@ class ImuFirstGuide:
         self._position_start_u = 0.0 # 位置跟随：这一段同一边的偏差从哪儿（路程）开始
         self.rtk_accepted = False    # 当前观测实际通过质量及跳点门（遥测 straight.rtk_accepted）
         self.target_rate = 0.0       # 平滑目标的连续角速度，rad/s
-        self._fit = None             # rtk_fit：(起点横偏, IMU 推算横移, [c, b, r, k], P, 当前这一格（见 _empty_cell）)
+        self._fit = None             # rtk_fit：(起点横偏, IMU 推算横移, [c, b, r, k], P, 当前这一格 [Σ路程, Σ残差, 个数, 起点, Σ∫横滚])
         self.track_lag_in = 0.0      # 跟踪器每拍给：模型走向 − IMU 车头，rad（ImuFirstConfig.track_lag_*）
-        self.track_lag = 0.0         # 此刻推算、超前用的滞后角，rad（关掉时 0）= track_lag_gain × track_lag_in
-        self.track_lag_gain = 1.0    # 这条线正在用的滞后强度（ImuFirstConfig.track_lag_learn；每条线从 1 起）
-        self._lag_est = None         # 在线学滞后强度的小卡尔曼：x [修正量 a, 角度 b, 强度 g]、P、上一点路程 u、模型滞后横移 L
+        self.track_lag = 0.0         # 此刻推算、超前用的滞后角，rad（关掉时 0）
         self.rtk_verified = False    # 这拍 RTK 经载波相位核对过没跳（调用方给）：偏得多就快追只在这时开
         self.crab = 0.0              # 此刻补的侧滑角（k × 横滚），rad；目标车头再减它（见 ImuFirstConfig.crab_*）
         self.roll = None             # 此刻用的横滚（低通、扣掉水平零点），rad；没有为空
@@ -734,8 +705,6 @@ class ImuFirstGuide:
                 # 没回来但新位置稳定、跳开那一下不远：认卫星，让卡尔曼的修正量能挪过去（推算上仍按 fit_rate_m 慢慢挪）。
                 # 只按 IMU 走的这段推算和卫星又差出去多少都一起认（傍晚回放：按累积差判就一直认不上）
                 self._fit['P'][0][0] += step * step
-                if self._lag_est is not None:
-                    self._lag_est['P'][0][0] += step * step
                 self.mode = 'rtk'
                 self.jumps_accepted += 1
                 hist.clear()
@@ -798,20 +767,7 @@ class ImuFirstGuide:
             self._fit = dict(e0=measured, imu=0.0, x=[0.0, 0.0, 0.0, k0],
                              P=[[sc * sc, 0.0, 0.0, 0.0], [0.0, sb * sb, 0.0, 0.0], [0.0, 0.0, sr * sr, 0.0],
                                 [0.0, 0.0, 0.0, sk * sk]],
-                             u=0.0, Phi=0.0, phi_total=0.0, lam_total=0.0, used_total=0.0,
-                             cell=self._empty_cell(), c=0.0, b=0.0, anchor=not rtk_ok)
-            self.track_lag_gain = 1.0
-            self._lag_est = None
-            if cfg.track_lag_learn and cfg.track_lag_m > 0.0:
-                g0, var0 = 1.0, cfg.track_lag_gain_sigma ** 2
-                carried = self._lag_carried()
-                if carried is not None:
-                    # 前面同一方向轴的线学到的：从它起（助跑、线头就用上），不确定度加 track_lag_carry_sigma，不超过原先验
-                    g0, var0 = carried[0], min(var0, carried[1] + cfg.track_lag_carry_sigma ** 2)
-                    self.track_lag_gain = carried[2]
-                sa = 0.05                   # 修正量不管：起点横偏 + 推算里已经用上的滞后横移都在这里
-                self._lag_est = dict(x=[0.0, 0.0, g0], u=0.0, L=0.0,
-                                     P=[[sa * sa, 0.0, 0.0], [0.0, sb * sb, 0.0], [0.0, 0.0, var0]])
+                             u=0.0, Phi=0.0, phi_total=0.0, cell=[0.0, 0.0, 0, 0.0, 0.0], c=0.0, b=0.0, anchor=not rtk_ok)
             self.e, self._rel, self._travel, self.innovation = measured, rel, 0.0, 0.0
             self.fit_e = measured
             self.crab = k0 * phi
@@ -820,16 +776,11 @@ class ImuFirstGuide:
         h, hp = rel, self._rel
         f = self._fit
         f['imu'] += distance * math.sin(0.5 * (h + hp)) + nx * (math.sin(h) - math.sin(hp)) + ny * (math.cos(h) - math.cos(hp))
-        lam_in = self.track_lag_in if cfg.track_lag_m > 0.0 else 0.0
-        self.track_lag = self.track_lag_gain * lam_in
-        if lam_in:
-            # 走向滞后：车走的方向 = 车头 + 滞后角（只平移，不进喷头杠杆项）。推算按用上的 g × 模型滞后角走；另记模型原样
-            # （g = 1）带来的横移 lam_total、推算里用上的 used_total，在线学强度用（_lag_learn）
+        self.track_lag = self.track_lag_in if cfg.track_lag_m > 0.0 else 0.0
+        if self.track_lag:
+            # 走向滞后：车走的方向 = 车头 + 滞后角（只平移，不进喷头杠杆项）
             m = 0.5 * (h + hp)
-            used = distance * (math.sin(m + self.track_lag) - math.sin(m))
-            f['imu'] += used
-            f['lam_total'] += distance * (math.sin(m + lam_in) - math.sin(m))
-            f['used_total'] += used
+            f['imu'] += distance * (math.sin(m + self.track_lag) - math.sin(m))
         self._rel = rel
         self._travel += abs(distance)
         f['phi_total'] += phi * abs(distance)
@@ -846,8 +797,6 @@ class ImuFirstGuide:
             cell[1] += measured - base
             cell[2] += 1
             cell[4] += f['phi_total']
-            cell[5] += f['lam_total']
-            cell[6] += f['used_total']
             if u - cell[3] >= cfg.fit_bin_m:
                 hu, z, ph = cell[0] / cell[2], cell[1] / cell[2], cell[4] / cell[2]
                 if f['anchor'] and self._fit_start_wrong(hu, z, ph):
@@ -856,14 +805,11 @@ class ImuFirstGuide:
                     f['anchor'] = False
                     self._persist_check(hu, z, ph)
                     self._fit_step(hu, z, ph)
-                if self._lag_est is not None and not self.poor_sky:
-                    # 卫星横偏 − 不含滞后的 IMU 推算 = 修正量 + 角度 × 路程 + g × 模型滞后横移
-                    self._lag_learn(hu, z + cell[6] / cell[2], cell[5] / cell[2])
-                cell[:] = self._empty_cell()
+                cell[:] = [0.0, 0.0, 0, 0.0, 0.0]
                 self.fit_points += 1
                 c_now, b_now = self._fit_now(u)
         else:
-            cell[:] = self._empty_cell()
+            cell[:] = [0.0, 0.0, 0, 0.0, 0.0]
             self._persist = None     # 没有可信观测的里程不能算成“持续偏差”
             self._step_hist.clear()  # 跳动只和连续可信的观测比
         lim = math.sin(cfg.max_heading_fix_deg * DEG)
@@ -875,8 +821,6 @@ class ImuFirstGuide:
         # 用到车头上的角度（β 和补的侧滑）带来的横移照常补（IMU 推算不含）；只有额外的纠正按 fit_rate_m 限速
         f['c'] += (f['b'] + self.crab) * step
         f['c'] += max(-cfg.fit_rate_m * step, min(cfg.fit_rate_m * step, c_now - f['c']))
-        if self._lag_est is not None and not self.poor_sky:
-            self._lag_gain_step(step)
         enough = self.fit_points * cfg.fit_bin_m >= cfg.fit_start_points_m - 1e-9
         start = u < cfg.fit_start_m and enough
         if self.poor_sky and enough:
@@ -1025,60 +969,8 @@ class ImuFirstGuide:
         if hu - p[0][0] >= need - 1e-9 and abs(mean) > pe:
             P = self._fit['P']
             P[0][0] += mean * mean
-            if self._lag_est is not None:
-                self._lag_est['P'][0][0] += mean * mean
             self.persists += 1
             self._persist = None
-
-    @staticmethod
-    def _empty_cell():
-        """拟合攒点的一格：[Σ路程, Σ(卫星横偏 − 推算), 个数, 起点, Σ∫横滚, Σ模型滞后横移, Σ推算里用上的滞后横移]。"""
-        return [0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0]
-
-    def _lag_learn(self, hu, z, lam):
-        """在线学滞后强度（ImuFirstConfig.track_lag_learn）：小卡尔曼 [修正量 a, 角度 b, 强度 g] 从上一点推到路程 hu
-        （a += b·Δ + g·Δ模型滞后横移，a、b 按拟合同样的距离随机游走，g 一条线里不变），再用这一点 z（卫星横偏 −
-        不含滞后的 IMU 推算，lam 这时的模型滞后横移）更新。只学不用：用不用、怎么用见 _lag_gain_step。"""
-        cfg, est = self.cfg, self._lag_est
-        x, P = est['x'], est['P']
-        d = max(0.0, hu - est['u'])
-        F = [[1.0, d, lam - est['L']], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-        q = [cfg.fit_walk_c_m ** 2 * d, self._walk_b() ** 2 * d, 0.0]
-        x[:] = [sum(F[i][k] * x[k] for k in range(3)) for i in range(3)]
-        FP = [[sum(F[i][k] * P[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
-        P = [[sum(FP[i][k] * F[j][k] for k in range(3)) + (q[i] if i == j else 0.0) for j in range(3)] for i in range(3)]
-        s = P[0][0] + cfg.fit_noise_m ** 2
-        k = [P[i][0] / s for i in range(3)]
-        r = z - x[0]
-        x[:] = [x[i] + k[i] * r for i in range(3)]
-        x[2] = max(cfg.track_lag_gain_min, min(cfg.track_lag_gain_max, x[2]))
-        est['P'] = [[P[i][j] - k[i] * P[0][j] for j in range(3)] for i in range(3)]
-        est['u'], est['L'] = hu, lam
-        self._lag_remember()
-
-    def _lag_gain_step(self, step):
-        """学到的 g 标准差到 track_lag_gain_use_sigma 以内才用，用上的 g 每走 1 m 最多挪 track_lag_gain_rate_m。"""
-        cfg, est = self.cfg, self._lag_est
-        if math.sqrt(max(0.0, est['P'][2][2])) > cfg.track_lag_gain_use_sigma:
-            return
-        dg = cfg.track_lag_gain_rate_m * step
-        before = self.track_lag_gain
-        self.track_lag_gain += max(-dg, min(dg, est['x'][2] - self.track_lag_gain))
-        if self.track_lag_gain != before:
-            self._lag_remember()
-
-    def _lag_carried(self):
-        """跨线记忆里这条方向轴的 (g, 方差, 用上的 g)，没有为 None。"""
-        if self.lag_memory is None or self.line_axis is None:
-            return None
-        return self.lag_memory.lookup(self.line_axis, self.cfg.track_lag_carry_match_deg * DEG)
-
-    def _lag_remember(self):
-        if self.lag_memory is None or self.line_axis is None or self._lag_est is None:
-            return
-        est = self._lag_est
-        self.lag_memory.store(self.line_axis, self.cfg.track_lag_carry_match_deg * DEG, est['x'][2], est['P'][2][2],
-                              self.track_lag_gain)
 
     def _fit_now(self, u, ph=None):
         """卡尔曼状态（上一点）推到路程 u（这时 ∫横滚 ph，空 = 现在的）：(修正量 c, 角度 b)，含角度变化速度 r、侧滑 k。"""
@@ -1132,52 +1024,8 @@ class ImuFirstGuide:
                     first_crab_k=None if self._fit is None else round(self._fit['x'][3], 4),
                     first_crab_deg=round(math.degrees(self.crab), 4),
                     first_track_lag_deg=round(math.degrees(self.track_lag), 4),
-                    first_track_lag_gain=round(self.track_lag_gain, 3),
-                    first_track_lag_gain_fit=None if self._lag_est is None else round(self._lag_est['x'][2], 3),
-                    first_track_lag_gain_sigma=None if self._lag_est is None else round(
-                        math.sqrt(max(0.0, self._lag_est['P'][2][2])), 3),
                     first_roll_deg=None if self.roll is None else round(math.degrees(self.roll), 3),
                     first_poor_sky=self.poor_sky, first_poor_sky_exit=self.poor_sky_exit)
-
-
-class TrackLagMemory:
-    """跨线带着的滞后强度（user_rules.TRACK_LAG_CARRY_*）：按直线方向轴（模 180°）记 (g, 方差, 用上的 g)。纯数据，
-    任务层建、按作业 / 开机清（line_mission），跟踪器每拍交给直线 guide。"""
-
-    def __init__(self):
-        self.entries = []            # [方向轴 rad（0…π）, g, 方差, 用上的 g]
-
-    def clear(self):
-        self.entries = []
-
-    @staticmethod
-    def _axis(yaw):
-        return yaw % math.pi
-
-    def _nearest(self, yaw, match):
-        a = self._axis(yaw)
-        best, gap = None, None
-        for e in self.entries:
-            d = abs(a - e[0])
-            d = min(d, math.pi - d)
-            if d <= match and (gap is None or d < gap):
-                best, gap = e, d
-        return best
-
-    def lookup(self, yaw, match):
-        e = self._nearest(yaw, match)
-        return None if e is None else (e[1], e[2], e[3])
-
-    def store(self, yaw, match, g, var, used):
-        e = self._nearest(yaw, match)
-        if e is None:
-            self.entries.append([self._axis(yaw), g, var, used])
-        else:
-            e[1:] = [g, var, used]
-
-    def status(self):
-        return [dict(axis_deg=round(math.degrees(e[0]), 1), gain=round(e[1], 3), sigma=round(math.sqrt(max(0.0, e[2])), 3),
-                     used=round(e[3], 3)) for e in self.entries]
 
 
 class TrackLag:
@@ -1328,10 +1176,8 @@ def imu_first_target(cfg, guide, target, line_yaw, dt, align_rate_deg_s, align_d
     if lead > 0.0:
         # 滞后角顶到上限时模型走向跟着车头一起转，超前就成了多出来的车头增益（11-28 实车助跑摆 3.7–3.9°）：
         # |滞后角| 从上限的 50% 到 100% 超前线性退到 0
-        # 在线学强度时用上的滞后角是 g × 模型角，上限跟着乘 g（g = 1 和原来一样；g = 0 没有滞后，超前照旧不退）
-        lag_max = cfg.track_lag_max_deg * DEG * getattr(guide, 'track_lag_gain', 1.0)
-        if lag_max > 1e-12:
-            lead *= max(0.0, min(1.0, (lag_max - abs(getattr(guide, 'track_lag', 0.0))) / (0.5 * lag_max)))
+        lag_max = cfg.track_lag_max_deg * DEG
+        lead *= max(0.0, min(1.0, (lag_max - abs(getattr(guide, 'track_lag', 0.0))) / (0.5 * lag_max)))
     if lead > 0.0 and getattr(guide, '_rel', None) is not None:
         # 走向超前（ImuFirstConfig.track_lag_*）：模型走向（相对线）= 车头 + β + 侧滑 + 滞后角，往想要的走向 bias 再多转
         # lead 倍差。滞后角跟着车头一起变，模型走向本身只随里程动，所以不是对此刻车头的正反馈

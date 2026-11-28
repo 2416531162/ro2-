@@ -689,7 +689,6 @@ class PathTracker:
         self._fit_bad_t = None
         self._quality_frame_t = None    # 最近数过的定位帧时刻
         self._rtk_verified = None       # (定位帧时刻, 那帧 RTK 经载波相位核对过没跳)：set_rtk_verified，快追用
-        self._lag_memory = None         # 跨线带着的滞后强度（set_lag_memory，任务层给）；None = 每条线自己学
         self._quality_bad_n = 0         # 定位质量连续不合格的帧数
         self._quality_bad_t = None      # 最近一次（连续 fit_quality_frames 帧）不合格的时刻
         self._pair_bad_n = 0            # 两天线距离误差连续超限的帧数（单独计，恢复等 fit_pair_settle_s）
@@ -913,10 +912,6 @@ class PathTracker:
         """只看接收机（σ、卫星数、固定解）的 _rtk_quality_ok：不合格之后连续合格 fit_settle_s 才算好。"""
         first, bad = self.cfg.straight_imu_first, self._receiver_bad_t
         return self._imu_now is None or bad is None or self._imu_now - bad > first.fit_settle_s
-
-    def set_lag_memory(self, memory):
-        """跨线带着的滞后强度（line_cascade.TrackLagMemory，user_rules.TRACK_LAG_CARRY）；None = 每条线自己学。"""
-        self._lag_memory = memory
 
     def set_rtk_verified(self, t, ok):
         """最近一帧主天线定位经 RTK 完好性（载波相位）核对过没跳：直线偏得多就快追（ImuFirstConfig.fast_follow_*）只在这时开。"""
@@ -1869,9 +1864,6 @@ class PathTracker:
             # steering：IMU 已经在开（上一拍权重 > 0）；rtk_trim、rtk_fit 都关时这以后卫星不再修正
             # 走向滞后：转弯 / 原地转后车走的方向还没跟上车头（ImuFirstConfig.track_lag_*）
             guide.track_lag_in = self._track_lag.lag if self._track_lag_outer is None else self._track_lag_outer
-            # 滞后强度跨线带着（ImuFirstConfig.track_lag_carry_*）：按这条直线的方向轴找前面学到的，记忆由任务层给（set_lag_memory）
-            guide.line_axis = piece.yaw
-            guide.lag_memory = self._lag_memory
             # 快追只在这帧 RTK 经载波相位核对过时开（ImuFirstConfig.fast_follow_*，set_rtk_verified）
             ver = self._rtk_verified
             guide.rtk_verified = bool(ver is not None and ver[1] and self._imu_now is not None
@@ -3232,10 +3224,6 @@ class SectionTracker:
     def set_rtk_verified(self, t, ok):
         for tracker in self.trackers:
             tracker.set_rtk_verified(t, ok)
-
-    def set_lag_memory(self, memory):
-        for tracker in self.trackers:
-            tracker.set_lag_memory(memory)
 
     def set_motor_current(self, t, left_a, right_a):
         for tracker in self.trackers:
