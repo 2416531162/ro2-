@@ -327,6 +327,13 @@ class ImuFirstConfig:
     # 慢慢学（还把上一条线反方向的侧滑带到下一条线开头）。现在拟合多一个量 k（侧滑 / 横滚），卫星轨迹和 IMU 推算的差由 b 和
     # k × ∫横滚 一起解释（卫星实时量侧滑），目标车头再减 k × 此刻横滚（坡一变就补）；k 带到下一条线。
     # 横滚用扣掉水平零点的（平地 ≈ 0），低通 crab_roll_tau_s（颠簸不进转向），超过 crab_max_roll_deg 或断了不补
+    # 走向滞后（user_rules.TRACK_LAG_*，11-28）：转弯后车走的方向按里程 track_lag_m 一阶跟上车头，最多差 track_lag_max_deg
+    # （跟踪器全程跟踪，每拍给 guide.track_lag_in）。推算横偏按「车头 + 滞后角」平移（不进喷头杠杆项）；目标车头再超前
+    # track_lag_lead ×（想要的走向 − 模型走向），最多 track_lag_lead_max_deg。track_lag_m = 0 关
+    track_lag_m: float = rules.TRACK_LAG_M
+    track_lag_max_deg: float = rules.TRACK_LAG_MAX_DEG
+    track_lag_lead: float = rules.TRACK_LAG_LEAD
+    track_lag_lead_max_deg: float = rules.TRACK_LAG_LEAD_MAX_DEG
     crab_enabled: bool = True
     crab_prior: float = rules.CRAB_PRIOR
     crab_prior_sigma: float = 0.10
@@ -410,6 +417,13 @@ class ImuFirstConfig:
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(name + ' 必须是有限正数')
+        if not (math.isfinite(self.track_lag_m) and self.track_lag_m >= 0.0):
+            raise ValueError('track_lag_m 必须是有限非负数（0 = 关）')
+        for name in ('track_lag_max_deg', 'track_lag_lead_max_deg'):
+            if not (math.isfinite(getattr(self, name)) and getattr(self, name) > 0.0):
+                raise ValueError(name + ' 必须是有限正数')
+        if not (math.isfinite(self.track_lag_lead) and self.track_lag_lead >= 0.0):
+            raise ValueError('track_lag_lead 必须是有限非负数')
         if type(self.grass_enabled) is not bool:
             raise ValueError('grass_enabled 必须是 True 或 False')
         if type(self.raw_lateral) is not bool:
@@ -494,6 +508,8 @@ class ImuFirstGuide:
         self.rtk_accepted = False    # 当前观测实际通过质量及跳点门（遥测 straight.rtk_accepted）
         self.target_rate = 0.0       # 平滑目标的连续角速度，rad/s
         self._fit = None             # rtk_fit：(起点横偏, IMU 推算横移, [c, b, r, k], P, 当前这一格 [Σ路程, Σ残差, 个数, 起点, Σ∫横滚])
+        self.track_lag_in = 0.0      # 跟踪器每拍给：模型走向 − IMU 车头，rad（ImuFirstConfig.track_lag_*）
+        self.track_lag = 0.0         # 此刻推算、超前用的滞后角，rad（关掉时 0）
         self.crab = 0.0              # 此刻补的侧滑角（k × 横滚），rad；目标车头再减它（见 ImuFirstConfig.crab_*）
         self.roll = None             # 此刻用的横滚（低通、扣掉水平零点），rad；没有为空
         self.fit_e = None            # 慢速角度拟合给出的位置，和实际控制横偏分开记录
@@ -756,6 +772,11 @@ class ImuFirstGuide:
         h, hp = rel, self._rel
         f = self._fit
         f['imu'] += distance * math.sin(0.5 * (h + hp)) + nx * (math.sin(h) - math.sin(hp)) + ny * (math.cos(h) - math.cos(hp))
+        self.track_lag = self.track_lag_in if cfg.track_lag_m > 0.0 else 0.0
+        if self.track_lag:
+            # 走向滞后：车走的方向 = 车头 + 滞后角（只平移，不进喷头杠杆项）
+            m = 0.5 * (h + hp)
+            f['imu'] += distance * (math.sin(m + self.track_lag) - math.sin(m))
         self._rel = rel
         self._travel += abs(distance)
         f['phi_total'] += phi * abs(distance)
@@ -845,7 +866,7 @@ class ImuFirstGuide:
             self._position_sign = 0
             self._position_confirmed_m = 0.0
         self._position_correction = 0.0
-        heading = self.beta + self.crab
+        heading = self.beta + self.crab + self.track_lag
         if self._position_e is None:
             if self._position_confirmed_m >= self._confirm_m(self._position_start_u, cfg.position_follow_confirm_m):
                 self._position_e = self.fit_e
@@ -993,8 +1014,39 @@ class ImuFirstGuide:
                     first_fit_rate_deg_m=None if self._fit is None else round(math.degrees(self._fit['x'][2]), 5),
                     first_crab_k=None if self._fit is None else round(self._fit['x'][3], 4),
                     first_crab_deg=round(math.degrees(self.crab), 4),
+                    first_track_lag_deg=round(math.degrees(self.track_lag), 4),
                     first_roll_deg=None if self.roll is None else round(math.degrees(self.roll), 3),
                     first_poor_sky=self.poor_sky, first_poor_sky_exit=self.poor_sky_exit)
+
+
+class TrackLag:
+    """走向滞后模型（ImuFirstConfig.track_lag_*，user_rules.TRACK_LAG_*）：模型走向按里程 track_lag_m 一阶跟上 IMU 车头，
+    |走向 − 车头| ≤ track_lag_max_deg；原地转、倒车不放松（只有往前走才跟上）。纯计算，跟踪器每拍给 IMU 航向角和车速。
+    lag = 模型走向 − IMU 车头，rad；track_lag_m = 0 时一直 0。倒车段（车头、走向都 +π）滞后角同号，直接用。"""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._track = None
+        self.lag = 0.0
+
+    def step(self, cfg, yaw, speed, dt):
+        if cfg.track_lag_m <= 0.0:
+            self.reset()
+            return 0.0
+        if yaw is None or not math.isfinite(yaw):
+            return self.lag
+        if self._track is None:
+            self._track = yaw
+        else:
+            if speed > 0.02 and dt > 0.0:
+                a = min(1.0, speed * dt / cfg.track_lag_m)
+                self._track = wrap(self._track + a * wrap(yaw - self._track))
+            lim = cfg.track_lag_max_deg * DEG
+            self._track = wrap(yaw + max(-lim, min(lim, wrap(self._track - yaw))))
+        self.lag = wrap(self._track - yaw)
+        return self.lag
 
 
 def paint_weight(cfg, along_m):
@@ -1111,6 +1163,13 @@ def imu_first_target(cfg, guide, target, line_yaw, dt, align_rate_deg_s, align_d
     lim = max_bias_deg * DEG
     bias = max(-lim, min(lim, -math.atan(k_e * math.copysign(excess, e))))
     desired = wrap(line_yaw - guide.offset - guide.beta - getattr(guide, 'crab', 0.0) + bias)
+    lead = getattr(cfg, 'track_lag_lead', 0.0) if getattr(cfg, 'track_lag_m', 0.0) > 0.0 else 0.0
+    if lead > 0.0 and getattr(guide, '_rel', None) is not None:
+        # 走向超前（ImuFirstConfig.track_lag_*）：模型走向（相对线）= 车头 + β + 侧滑 + 滞后角，往想要的走向 bias 再多转
+        # lead 倍差。滞后角跟着车头一起变，模型走向本身只随里程动，所以不是对此刻车头的正反馈
+        track = guide._rel + guide.beta + getattr(guide, 'crab', 0.0) + getattr(guide, 'track_lag', 0.0)
+        lim = cfg.track_lag_lead_max_deg * DEG
+        desired = wrap(desired + max(-lim, min(lim, lead * (bias - track))))
     rate = cfg.rate_deg_s if aligned and not guide.fast else align_rate_deg_s
     rate += entry_weight*(max(align_rate_deg_s,cfg.runup_rate_deg_s)-rate)
     gap = wrap(desired - target)

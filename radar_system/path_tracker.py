@@ -37,7 +37,7 @@ import user_rules as rules
 from heading_control import HeadingControl, HeadingControlConfig
 from heading_hold import HoldConfig
 from paint_start import PaintStartGuard
-from line_cascade import (CascadeConfig, GroundLoad, ImuFirstConfig, ImuFirstGuide, PullBoost, imu_first_target,
+from line_cascade import (CascadeConfig, GroundLoad, ImuFirstConfig, ImuFirstGuide, PullBoost, TrackLag, imu_first_target,
                           learn_heading_offset, lateral_heading_step, paint_deadband, paint_pull, paint_weight, runup_weight)
 
 
@@ -665,6 +665,9 @@ class PathTracker:
             max_wz=0.35, i_max=0.15, direct_rate_damping=config.straight_direct_rate_damping))
         first = config.straight_imu_first
         self._straight_guide = None if first is None else ImuFirstGuide(first)
+        # 走向滞后（ImuFirstConfig.track_lag_*）：单独用时自己跟踪；在 SectionTracker 里由外层全程跟踪（含原地转、段交接）后给
+        self._track_lag = TrackLag()
+        self._track_lag_outer = None
         self._pull_boost = None if first is None else PullBoost(first)       # 画线往回拉加强（ImuFirstConfig.boost_*）
         # 草地识别（ImuFirstConfig.grass_*）：整段跟踪共用，换直线不清（地面不随线变）；任务层给的最近一帧两轮电机电流
         self._ground = None if first is None else GroundLoad(first)
@@ -1339,6 +1342,8 @@ class PathTracker:
         """返回 (vx, wz)。pose 需有 x, y, yaw, speed, yaw_rate, usable_for_control。"""
         self._clock += dt
         self._advance_cruise(dt)
+        if self._track_lag_outer is None and self._straight_guide is not None:
+            self._track_lag.step(self._straight_guide.cfg, None if self._imu is None else self._imu[1], pose.speed, dt)
         self._straight_raw = None
         steer = None
         if self.st.state == 'RUNNING' and pose.usable_for_control:
@@ -1840,6 +1845,8 @@ class PathTracker:
             guide.set_poor_sky(self._sigma_lp is not None and self._sigma_lp > first.poor_sky_sigma_m,
                                bool(self._ground is not None and self._ground.grass))
             # steering：IMU 已经在开（上一拍权重 > 0）；rtk_trim、rtk_fit 都关时这以后卫星不再修正
+            # 走向滞后：转弯 / 原地转后车走的方向还没跟上车头（ImuFirstConfig.track_lag_*）
+            guide.track_lag_in = self._track_lag.lag if self._track_lag_outer is None else self._track_lag_outer
             guide.update(measured, rel, max(0.0, pose.speed)*dt, dt, (nx, ny), rtk_ok, fast=st.s < self.paint_from_m,
                          steering=self._straight_weight > 0.0, roll=self._roll_now(dt), raw=raw_mode)
             if first.rtk_fit and entry_weight>0. and rtk_ok and guide.rtk_accepted:
@@ -2884,6 +2891,8 @@ class SectionTracker:
             raise ValueError('原地转向收尾减速不能小于角加速度')
         self.pivot_brake = pivot_accel if pivot_brake is None else pivot_brake
         self.trackers = []
+        self._track_lag = TrackLag()        # 走向滞后，全程跟踪（_track_lag_step）
+        self._track_lag_imu = None
         for i, sec in enumerate(self.sections):
             reverse_straight = (sec.direction < 0 and config.straight_imu_enabled
                                 and all(p.straight for p in sec.path.pieces))
@@ -3131,6 +3140,7 @@ class SectionTracker:
 
     def sync(self, now, imu, lever=None):
         """倒车按行进方向换算航向和杆臂；角速度方向不变。原地转向由外层控制。"""
+        self._track_lag_imu = imu
         for sec,tracker in zip(self.sections,self.trackers):
             reverse=sec.direction<0
             value=imu
@@ -3246,8 +3256,25 @@ class SectionTracker:
         self.st.v_cmd = 0.0
         return 0.0, 0.0
 
+    def _track_lag_step(self, pose, dt):
+        """走向滞后（ImuFirstConfig.track_lag_*）：全程按前进坐标跟踪（原地转、段交接都接着），给每段跟踪器同一个滞后角。
+        各段的 PathTracker 只换一下车头方向（倒车段 +π），滞后角同号。"""
+        guide = next((t._straight_guide for t in self.trackers if getattr(t, '_straight_guide', None) is not None), None)
+        if guide is None:
+            return
+        imu = getattr(self, '_track_lag_imu', None)
+        yaw = None
+        try:
+            yaw = None if imu is None else float(imu[1])
+        except (TypeError, ValueError, IndexError):
+            yaw = None
+        lag = self._track_lag.step(guide.cfg, yaw, pose.speed, dt)
+        for tracker in self.trackers:
+            tracker._track_lag_outer = lag
+
     def update(self, pose, dt):
         """返回 (vx, wz)，vx 倒车为负。pose 需有 x, y, yaw, speed, yaw_rate, usable_for_control。"""
+        self._track_lag_step(pose, dt)
         if self.pivot_rate is None:
             return self._update(pose, dt)
         self._turn_clock += dt

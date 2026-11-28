@@ -268,6 +268,10 @@ class FusionConfig:
     # 一段里车头转过超过这么多、而且比半径 track_heading_min_radius_m 的圆弧转得还急（原地转）就从这帧重新起一段
     track_heading_max_turn_deg: float = 30.0
     track_heading_min_radius_m: float = 0.5
+    # 走向滞后（user_rules.TRACK_LAG_*，Gen5 在 line_node 开）：按卫星位移对车头时，推算位移按「车头 + 模型滞后角」的方向
+    # （转弯后车走的方向按里程 track_lag_m 一阶跟上车头，最多差 track_lag_max_deg）。0 = 不用
+    track_lag_m: float = 0.0
+    track_lag_max_deg: float = 1.0
     # 对好以后一段差得超过 3σ 当跳点不修；连着 track_heading_recover_n 段都这样、彼此差不到 track_heading_recover_spread_deg：
     # 不是跳点，是车头本身错了（IMU 航向角跳、开头错），放开按卫星位移重新对（不然一直挡着、错到底）
     track_heading_recover_n: int = 3
@@ -319,7 +323,7 @@ class FusionConfig:
             elif name in ('yaw_scale_sigma', 'heading_sync_s', 'antenna_height_m', 'rtk_hold_s', 'dual_weight_m', 'fix_jitter_k',
                           'secondary_baseline_m',
                           'rejoin_rate_mps', 'hold_wheel_scale_error',
-                          'course_init_distance_m', 'course_refine_distance_m', 'course_align_distance_m'):
+                          'course_init_distance_m', 'course_refine_distance_m', 'course_align_distance_m', 'track_lag_m'):
                 if value < 0:
                     raise ValueError(name + ' 不能为负')
             elif name not in ('baseline_yaw_body_deg', 'mount_offset_deg') and value <= 0:
@@ -636,6 +640,7 @@ class _State:
         self.track_ready = False
         self.track_aligns = self.track_rejected = self.track_recovered = 0
         self.track_reject_run = None        # 连着被挡的段：(段数, 第一段的差 rad)
+        self.track_lag = None               # 走向滞后（FusionConfig.track_lag_m）：上次 (IMU 航向角, 里程, 滞后角 rad)，元组随快照恢复
         self.dual_check = None
         self.imu_yaw = None                 # 上一帧 IMU 航向角（yaw_input = 'angle'）
         self.mismatch_since = None          # 差速车：IMU 转向与轮速里程计相反从什么时候开始
@@ -1984,6 +1989,28 @@ class GnssFusion:
                     c, sn = math.cos(s.yaw), math.sin(s.yaw)
                     s.x, s.y = xy[0] - (c*ax - sn*ay), xy[1] - (sn*ax + c*ay)
 
+    def _track_lag_step(self):
+        """走向滞后（FusionConfig.track_lag_m，user_rules.TRACK_LAG_*）：模型走向按里程 track_lag_m 一阶跟上 IMU 航向角，
+        |走向 − 车头| ≤ track_lag_max_deg；原地转、倒车不放松。每次按卫星位移对车头时更新一次，返回这次推算这一段用的滞后角
+        （两次之间的平均，rad）；关掉时 0。"""
+        s, cfg = self._s, self.config
+        if cfg.track_lag_m <= 0 or s.imu_yaw is None:
+            return 0.0
+        lag_max = math.radians(cfg.track_lag_max_deg)
+        mid = 0.0
+        last = s.track_lag
+        if last is None:
+            lag = 0.0
+        else:
+            yaw0, odo0, lag0 = last
+            lag = max(-lag_max, min(lag_max, lag0 - _wrap(s.imu_yaw - yaw0)))
+            ahead = s.odo - odo0
+            if ahead > 0:
+                lag *= math.exp(-ahead / cfg.track_lag_m)
+            mid = 0.5 * (lag0 + lag)
+        s.track_lag = (s.imu_yaw, s.odo, lag)
+        return mid
+
     def _imu_course(self, sample, xy, track=False):
         """单天线定车头 / 修车头偏移（course_align_distance_m > 0）：车头 = IMU 航向角 + 偏移，偏移按卫星位移修。
 
@@ -1993,6 +2020,7 @@ class GnssFusion:
         course_align_distance_m 修一次；来回走、原地转为主（位移不到要求的一半）不算，已定车头后夹角超过 ALIGN_MAX_DEG
         （打滑、卫星跳）不修。"""
         s, cfg = self._s, self.config
+        c_mid = self._track_lag_step()
         ax, ay, _ = self._lever()
         c, sn = math.cos(s.yaw), math.sin(s.yaw)
         off = (c*ax - sn*ay, sn*ax + c*ay)
@@ -2012,7 +2040,7 @@ class GnssFusion:
                 return
         d = s.odo - odo
         mid = yaw + _wrap(s.yaw - yaw) / 2
-        drx, dry, dist = drx + d*math.cos(mid), dry + d*math.sin(mid), dist + abs(d)
+        drx, dry, dist = drx + d*math.cos(mid + c_mid), dry + d*math.sin(mid + c_mid), dist + abs(d)
         if track:
             need = cfg.track_heading_distance_m
         else:

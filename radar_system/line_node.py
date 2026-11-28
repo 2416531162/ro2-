@@ -438,6 +438,9 @@ def load_fusion_config(gnss_fusion, path):
     overrides.setdefault('track_heading_min_radius_m', user_rules.TRACK_HEADING_MIN_RADIUS_M)
     overrides.setdefault('track_heading_recover_n', user_rules.TRACK_HEADING_RECOVER_N)
     overrides.setdefault('dual_heading_check_deg', user_rules.DUAL_HEADING_CHECK_DEG)
+    # 按卫星位移对车头时补走向滞后（user_rules.TRACK_LAG_*，11-28）
+    overrides.setdefault('track_lag_m', user_rules.TRACK_LAG_M)
+    overrides.setdefault('track_lag_max_deg', user_rules.TRACK_LAG_MAX_DEG)
     # Gen5（HDA536T）：航向推算用 IMU 自己算的航向角（2026-09-28 用户要求）；原地转向转角大，
     # 按 3% 刻度误差加航向不确定度，测向按 20 ms 时间同步误差随转速降权。
     # IMU 始终提供连续转动；可信双天线慢校直行漂移，明显转弯后及时收敛。
