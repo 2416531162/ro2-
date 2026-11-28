@@ -58,7 +58,8 @@ class NoDryRun(unittest.TestCase):
         self.assertAlmostEqual(sec.paint_from_m, sec.path.length - 12. - rp.LINE_RUN_OUT_M, places=6)
         self.assertFalse(hasattr(rp, 'FIRST_RUN_UP_M'))
         car = rp.axle_for((-.8, 0.), 0., *NOZZLE) + (0.,)       # 喷头在线头后 0.8 m、已顺线：照旧倒 1.2 m 到助跑起点
-        reverse = [s for s in rp.plan_current(LINE, car, MIN_R, nozzle_x=NOZZLE)[0] if s.direction < 0]
+        pivot_line = replace(LINE, entry_turn='pivot')              # 原地进线才倒（圆弧进线 11-28 起一律走圆弧）
+        reverse = [s for s in rp.plan_current(pivot_line, car, MIN_R, nozzle_x=NOZZLE)[0] if s.direction < 0]
         self.assertEqual(len(reverse), 1)
         self.assertAlmostEqual(reverse[0].path.length, rp.RUN_UP_M - .8, places=6)
 

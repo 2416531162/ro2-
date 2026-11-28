@@ -1276,17 +1276,23 @@ def runup_entry(first, car, nozzle_x):
 def _entry(first, car, nozzle_x, entry_fn, turn='arc', radius=2.5, runup=RUN_UP_M, body=None):
     """差速车进线（开始作业、从图纸起点开始、续画 / 补画）：(分段, 接入路程米, 'straight' / 'pivot' / 'arc')。
 
-    原地方式（entry_fn：pivot_entry / runup_entry）本来就一下都不原地转——车已顺着线，直着开进来或直着倒到助跑起点——
-    两种都照用（'straight'）。要原地转时按 app 选的 turn（路线的 entry_turn，2026-11-27 用户「根据app实际选择」）：
-      pivot  照原地方式（'pivot'）；
-      arc    按 app 设的转弯半径 radius 走圆弧（arc_entry，'arc'）、接 app 设的直线助跑 runup：只往前、一段不停车、
-             两轮一路不换向；掉头尽量在场内一侧转。"""
+    按 app 选的 turn（路线的 entry_turn，2026-11-27 用户「根据app实际选择」）：
+      arc    一律按 app 设的转弯半径 radius 走圆弧（arc_entry，'arc'）、接 app 设的直线助跑 runup：只往前、一段不停车、
+             两轮一路不换向；掉头尽量在场内一侧转。车已顺着线也照走圆弧，不再直着倒回助跑起点（2026-11-28 用户
+             「如果选的是圆弧进线，就必须圆弧进」：11-28 09:41 车停在线头上、顺着线，原来按原地方式直着倒回 2.1 m 再往前，
+             往前 0.55 m 时万向轮翻转、车头甩 1.9°，线头 −1.35 cm；同一上午两条圆弧进线 −0.29 / −0.72 cm）；
+             只有一种照旧：车在助跑起点后方、顺着线，原地方式本来就是一段往前直着开进来（不倒车、不停、不转，'straight'）——
+             圆弧走法这时也就是这段直线；改走 Dubins 时车离助跑起点很近又偏一点会绕一整圈回来。
+      pivot  原地方式（entry_fn：pivot_entry / runup_entry）：车已顺着线就直着开进来或直着倒到助跑起点（'straight'），
+             要转时原地转（'pivot'）。"""
     entry, entry_m = entry_fn(first, car, nozzle_x)
+    if turn != 'pivot':
+        if len(entry) == 1 and entry[0][0] > 0 and _turned(entry, car[2]) <= 1e-9:
+            return entry, entry_m, 'straight'
+        return arc_entry(first, car, radius, runup, body) + ('arc',)
     if _turned(entry, car[2]) <= 1e-9:
         return entry, entry_m, 'straight'
-    if turn == 'pivot':
-        return entry, entry_m, 'pivot'
-    return arc_entry(first, car, radius, runup, body) + ('arc',)
+    return entry, entry_m, 'pivot'
 
 # ---- 路线本身（不含接入段）----
 

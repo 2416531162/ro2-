@@ -16,7 +16,8 @@ from robot_core.kinematics import ChassisGeometry
 def tracker():
     nozzle = (.24, -.4575)
     car = rp.axle_for((-.8, 0.), 0., *nozzle) + (0.,)
-    spec = rp.RouteSpec(kind='path', points=((0., 0.), (25., 0.)), closed=False, cruise=.8)
+    spec = rp.RouteSpec(kind='path', points=((0., 0.), (25., 0.)), closed=False, cruise=.8,
+                        entry_turn='pivot')   # 测倒车助跑交接：原地进线才倒（圆弧进线 11-28 起一律走圆弧）
     sections, entry = rp.plan_current(spec, car, .556, nozzle_x=nozzle)
     label_sections(sections, entry, .8)
     route = SectionTracker(sections, differential_config(PathConfig(cruise_mps=.8)),
