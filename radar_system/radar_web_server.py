@@ -352,6 +352,9 @@ class WebBridgeNode(Node):
         self.pub_line = self.create_publisher(String, '/line/command', 10)
         # App「驱动器参数」：状态取 /oid/status 的 tuning，修改转给 Gen5 驱动节点（oid_driver）
         self.sub_oid = self.create_subscription(String, '/oid/status', self.oid_status_cb, 1)
+        # 实时电流：从 /oid/trace 取左右轮 motor_a / bus_a（节流到 ~12.5 Hz，与 10 Hz 遥测匹配，避免 50 Hz 反复解 JSON）
+        self._oid_trace_at = 0.0
+        self.sub_oid_trace = self.create_subscription(String, '/oid/trace', self.oid_trace_cb, 1)
         self.pub_oid_tune = self.create_publisher(String, '/oid/tune', 10)
 
         self.get_logger().info('>>> 底盘、RTK、走直线节点状态已连接')
@@ -501,6 +504,27 @@ class WebBridgeNode(Node):
             tuning['_rx_monotonic'] = time.monotonic()
             with data_lock:
                 state['oid_tuning'] = tuning
+
+    def oid_trace_cb(self, msg):
+        now = time.monotonic()
+        if now - self._oid_trace_at < 0.08:
+            return
+        self._oid_trace_at = now
+        try:
+            d = json.loads(msg.data)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(d, dict):
+            return
+        motor = d.get('motor_a')
+        bus = d.get('bus_a')
+        if isinstance(motor, list) or isinstance(bus, list):
+            with data_lock:
+                state['oid_load'] = {
+                    'motor_a': motor if isinstance(motor, list) else None,
+                    'bus_a': bus if isinstance(bus, list) else None,
+                    '_rx_monotonic': now,
+                }
 
     def paint_trace_cb(self, msg):
         # 只有明确开启真实驱动后才按每拍喷线资格开泵；模拟模式和旧手动模式不自动开泵。

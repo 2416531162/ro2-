@@ -819,6 +819,21 @@ def drivers_telemetry(tuning, now):
                         'message': str(result.get('message') or '')} if result else None)}
 
 
+def load_telemetry(load, now):
+    """驱动节点 /oid/trace 的左右轮实时电流 → App 遥测 drive.motor_a / bus_a；超过 1 s 没更新为 None。"""
+    d = _fresh(load, now, 1.0)
+    if d is None:
+        return None
+    out = {}
+    for key in ('motor_a', 'bus_a'):
+        raw = d.get(key)
+        if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+            pair = [_num(raw[0], 2), _num(raw[1], 2)]
+            if pair[0] is not None or pair[1] is not None:
+                out[key] = pair
+    return out or None
+
+
 def build_telemetry(snap, *, now, seq):
     """radar_web_server 的 state 快照 -> 紧凑遥测。"""
     wt = snap.get('wheeltec') or {}
@@ -844,6 +859,9 @@ def build_telemetry(snap, *, now, seq):
         'rtk': rtk_telemetry(snap.get('gnss'), now),
         'line': line_telemetry(snap.get('line'), now),
     }
+    load = load_telemetry(snap.get('oid_load'), now)
+    if load is not None:
+        out['drive'].update(load)
     if type(motion.get('push_mode')) is bool:
         out['motion'].update(push_mode=motion['push_mode'], push_released=bool(motion.get('push_released')))
     if type(motion.get('auto_release')) is bool:
