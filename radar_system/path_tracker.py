@@ -2403,7 +2403,8 @@ class PathTracker:
         piece=tracker.path._piece(max(0.,s))
         arc=tracker.cfg.arc_speed_mps
         if arc is not None and tracker._work_arc_piece(piece):return arc
-        turn=min(TURN_SPEED_MPS,arc if arc is not None else math.inf)
+        # 不喷的弯按 TURN_SPEED_MPS（11-28 晚 0.55），不再和画弧定速 arc_speed_mps 取小：喷的圆弧上面已经按 arc 返回
+        turn=TURN_SPEED_MPS
         # 转场弯：内侧轮不低于 WHEEL_MIN_MPS（10-08 用户），不超过横向加速度（motion_speeds.transit_bend_speed）
         turn=transit_bend_speed(piece.kappa,tracker.geo.track_m,tracker.cfg.lat_accel_mps2,turn)
         return turn

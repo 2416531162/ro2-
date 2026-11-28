@@ -408,9 +408,11 @@ ARC_RUN_OUT_M = 0.2
 PAINT_SPEED_MPS = 0.8
 CRUISE_RANGE = (0.1, 1.0)
 LIVE_CRUISE_ACCEL_MPS2 = .15
-# 转场 1.5 m/s；转场弯 0.45 m/s（11-22 由 0.35 提）；画圆、画弧 0.5 m/s；差速车倒车 0.5 m/s
+# 转场 1.5 m/s；转场弯 0.55 m/s（11-22 由 0.35 提到 0.45，11-28 晚用户「速度得再加 0.1」0.45 → 0.55：进线、转场、圆弧掉头这些
+# 不喷的弯，不再被画弧定速 0.5 压住；R 1.5 m 时横向加速度 0.20 m/s²，同 differential_config 的 lat_accel_mps2）；画圆、画弧 0.5 m/s；
+# 差速车倒车 0.5 m/s
 TRANSIT_SPEED_MPS = 1.5
-TURN_SPEED_MPS = .45
+TURN_SPEED_MPS = .55
 PAINT_ARC_SPEED_MPS = .5
 DIFF_REVERSE_MPS = 0.5
 # 轮子最低速度最好不低于 0.3 m/s（10-08）
