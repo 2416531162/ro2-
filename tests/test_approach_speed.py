@@ -68,6 +68,38 @@ class ApproachSpeed(unittest.TestCase):
         self.assertGreater(max(v for d, v in far if d > 5.), 1.45)
         self.assertLessEqual(max(v for d, v in far if d <= 3.), .8 + 1e-6)
 
+    def test_planned_route_entry_far_from_the_start_runs_fast(self):
+        # 11-28：规划（route_plan._planned_sections）已按 paint_spans 给分段标好 field_role，label_sections 原来直接跳过、
+        # 没设接入速度，开始作业离起点远也只按画线速度 0.5 走（实车接入直线最快 0.50 m/s）。车在线头后方 25 m 顺着线：
+        # 路上到 1.5，离线头 3 m 内按画线速度
+        import route_plan as rp
+        spec = rp.RouteSpec(kind='path', points=((0., 0.), (16., 0.)), closed=False, cruise=.5, turn_radius=1.5, entry_turn='arc')
+        car = rp.axle_for((-25., 0.), 0., .235, -.465) + (0.,)
+        secs, entry_m = rp.plan_current(spec, car, .556, body=(.911, .604, .39), nozzle_x=(.235, -.465), info={})
+        self.assertIsNotNone(getattr(secs[-1], 'field_role', None))            # 规划已经标好
+        label_sections(secs, entry_m, .5)
+        self.assertEqual(secs[-1].entry_speed_mps, 1.5)
+        x0 = car[0]
+        tr = SectionTracker(secs, differential_config(PathConfig(cruise_mps=.5)), GEO)
+        x, v, t, rows = x0, 0., 0., []
+        sent = deque([(0., 0.)])
+
+        def pose():
+            return NS(x=x, y=car[1], yaw=0., speed=v, yaw_rate=0., usable_for_control=True, quality='RTK_FIXED', reasons=(),
+                      correction_xy=(0., 0.), correction_yaw=0., rtk_trusted=True, hold_age_s=0.)
+        assert tr.start(pose())
+        while t < 60. and tr.st.state == 'RUNNING' and x - x0 < entry_m:
+            vc, _ = tr.update(pose(), DT)
+            sent.append((t, vc))
+            while len(sent) > 1 and sent[1][0] <= t - .3:
+                sent.popleft()
+            v = sent[0][1]
+            x += v * DT
+            t += DT
+            rows.append((entry_m - (x - x0), v))
+        self.assertGreater(max(v for d, v in rows if d > 5.), 1.45)
+        self.assertLessEqual(max(v for d, v in rows if d <= 3.), .5 + 1e-6)
+
     def test_route_entry_is_labelled_transit_speed(self):
         a = Section(1, Route((0., 0., 0.), [(5., 0.)]))
         b = Section(1, Route((5., 0., 0.), [(8., 0.)]))

@@ -22,6 +22,12 @@ def label_sections(sections, entry_m, cruise):
         if getattr(sec,'field_role',None) is not None:
             if getattr(sec,'cruise_mps',None) is None:
                 sec.cruise_mps=entry_speed(cruise) if sec.field_role=='transit' and sec.direction>0 else cruise
+            # 规划已按 paint_spans 标好的喷线段（route_plan._planned_sections）：线头前那截接入照样按接入速度。原来这里直接跳过，
+            # 普通路线开始作业的接入一直按画线速度走（11-28 实车接入直线最快 0.50 m/s，19 m 走 42 s；用户「离起点比较远，
+            # 应该提速到 1.5 赶路」——10-07 就定过，没生效）。离正式路线 approach_zone_m 内照旧由 SectionTracker 按画线速度收
+            if (sec.field_role=='paint' and sec.direction>0 and getattr(sec,'entry_speed_mps',None) is None
+                    and (getattr(sec,'paint_from_m',0.) or 0.)>0.):
+                sec.entry_speed_mps=entry_speed(cruise)
             continue
         sec.field_role='transit' if mark>=sec.path.length-1e-8 else 'paint'
         sec.paint_from_m=mark
