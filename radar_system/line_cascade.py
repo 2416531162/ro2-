@@ -254,6 +254,12 @@ class ImuFirstConfig:
     # 角度仍由连续沿程观测学习，推算上按 fit_rate_m / 角度限速拉回。
     persist_m: float = rules.PERSIST_M
     persist_e_m: float = rules.PERSIST_E_M
+    # 跳动过滤（11-28 用户「跳动也当真偏也要过滤」，user_rules.PERSIST_JUMP_*）：可信卫星横偏（扣 IMU 推算和已拟合角度）
+    # 走 jump_filter_window_m 就变了超过 jump_filter_step_m，算卫星跳了一下（不到 jump_m 的小跳，跳点门挡不住）；
+    # 跳动处前后 persist_m 内开始的同侧偏差，真偏和位置跟随都要走满 persist_after_jump_m 才认。慢慢偏过去的照常 persist_m。
+    jump_filter_step_m: float = rules.PERSIST_JUMP_STEP_M
+    jump_filter_window_m: float = rules.PERSIST_JUMP_WINDOW_M
+    persist_after_jump_m: float = rules.PERSIST_AFTER_JUMP_M
     # 2a018383：角度拟合很稳，位置却落后可信卫星 1.6 cm；只放开一次位置协方差仍会再次落后。
     # 喷线后，可信观测连续同侧超过 1 cm 达 1 m，单独启用横偏跟随：IMU + 已学角度预测，卫星按
     # 距离平滑校正位置。角度/侧滑继续由原拟合学习，不把位置差当成转角；修正仍限 fit_rate_m。
@@ -392,6 +398,7 @@ class ImuFirstConfig:
                      'runup_rtk_tau_m', 'runup_k_e', 'runup_max_bias_deg', 'runup_rate_deg_s', 'runup_target_accel_deg_s2', 'runup_blend_m',
                      'fit_prior_rate_deg', 'fit_walk_r_deg', 'fit_max_rate_deg', 'fit_start_beta_rate_deg', 'fit_runup_beta_rate_deg',
                      'persist_m', 'persist_e_m', 'position_follow_min_e_m', 'position_follow_confirm_m',
+                     'jump_filter_step_m', 'jump_filter_window_m', 'persist_after_jump_m',
                      'position_follow_tau_m', 'position_follow_near_tau_m', 'fit_anchor_sigma', 'target_accel_deg_s2',
                      'head_k_e', 'head_max_bias_deg', 'crab_prior_sigma', 'crab_max', 'crab_roll_tau_s',
                      'crab_max_roll_deg', 'crab_roll_fresh_s', 'boost_e_m', 'boost_release_e_m', 'boost_persist_m',
@@ -478,7 +485,12 @@ class ImuFirstGuide:
         self._jump_step = 0.0        # rtk_fit：跳开那一下差了多少
         self.jumps_accepted = 0
         self._persist = None         # rtk_fit：最近同一边差超过 persist_e_m / 2 的连续点 (路程, 差)
+        self._persist_start = 0.0    # rtk_fit：这一段同一边的差从哪儿（路程）开始
         self.persists = 0            # 认过几次真偏
+        self._step_hist = deque()    # rtk_fit 跳动过滤：最近 jump_filter_window_m 的 (路程, 卫星横偏 − IMU 推算)
+        self._step_u = None          # 上一次小跳动在哪儿（路程），没有为空
+        self.small_jumps = 0         # 小跳动次数（遥测 first_small_jumps）
+        self._position_start_u = 0.0 # 位置跟随：这一段同一边的偏差从哪儿（路程）开始
         self.rtk_accepted = False    # 当前观测实际通过质量及跳点门（遥测 straight.rtk_accepted）
         self.target_rate = 0.0       # 平滑目标的连续角速度，rad/s
         self._fit = None             # rtk_fit：(起点横偏, IMU 推算横移, [c, b, r, k], P, 当前这一格 [Σ路程, Σ残差, 个数, 起点, Σ∫横滚])
@@ -703,6 +715,7 @@ class ImuFirstGuide:
     def source_changed(self):
         """卫星横偏换了来源（主 / 副天线）：跳点参照从这一拍重新攒，两根天线之间的差不算跳。"""
         self._fit_hist.clear()
+        self._step_hist.clear()
         self._position_sign = 0
         self._position_confirmed_m = 0.0
 
@@ -752,6 +765,7 @@ class ImuFirstGuide:
         self.innovation = measured - (base + c_now)
         self.rtk_accepted = self._fit_jump_check(measured - base, u, dt, rtk_ok)
         if self.rtk_accepted:
+            self._note_step(u, measured - base, b_now)
             if cell[2] == 0:
                 cell[3] = u
             cell[0] += u
@@ -772,6 +786,7 @@ class ImuFirstGuide:
         else:
             cell[:] = [0.0, 0.0, 0, 0.0, 0.0]
             self._persist = None     # 没有可信观测的里程不能算成“持续偏差”
+            self._step_hist.clear()  # 跳动只和连续可信的观测比
         lim = math.sin(cfg.max_heading_fix_deg * DEG)
         x[1] = max(-lim, min(lim, x[1]))
         b_now = max(-lim, min(lim, b_now))
@@ -822,6 +837,8 @@ class ImuFirstGuide:
         if qualified:
             if sign != self._position_sign:
                 self._position_confirmed_m = 0.0
+            if self._position_confirmed_m == 0.0:
+                self._position_start_u = self._travel
             self._position_sign = sign
             self._position_confirmed_m += step
         else:
@@ -830,7 +847,7 @@ class ImuFirstGuide:
         self._position_correction = 0.0
         heading = self.beta + self.crab
         if self._position_e is None:
-            if self._position_confirmed_m >= cfg.position_follow_confirm_m:
+            if self._position_confirmed_m >= self._confirm_m(self._position_start_u, cfg.position_follow_confirm_m):
                 self._position_e = self.fit_e
                 self._position_rel = rel
                 self._position_heading = heading
@@ -880,6 +897,24 @@ class ImuFirstGuide:
         if ph is not None:
             f['Phi'] = ph
 
+    def _note_step(self, u, z, b):
+        """跳动过滤（见 ImuFirstConfig.jump_filter_*）：这拍可信观测 z（卫星横偏 − IMU 推算，路程 u）和 jump_filter_window_m
+        以前那拍比，扣掉已拟合的角度 b，差超过 jump_filter_step_m 就记下这里跳了一下。"""
+        cfg, h = self.cfg, self._step_hist
+        while len(h) >= 2 and h[1][0] <= u - cfg.jump_filter_window_m:
+            h.popleft()
+        if h and abs(z - h[0][1] - b * (u - h[0][0])) > cfg.jump_filter_step_m:
+            if self._step_u is None or u - self._step_u > cfg.jump_filter_window_m:
+                self.small_jumps += 1                    # 同一下跳动连着几拍超门槛只算一次
+            self._step_u = u
+        h.append((u, z))
+
+    def _confirm_m(self, start_u, normal_m):
+        """从路程 start_u 开始的同一边偏差要走多远才认：跳动处前后 persist_m 内开始的按 persist_after_jump_m，否则 normal_m。"""
+        if self._step_u is not None and self._step_u >= start_u - self.cfg.persist_m:
+            return max(normal_m, self.cfg.persist_after_jump_m)
+        return normal_m
+
     def _persist_check(self, hu, z, ph=None):
         """rtk_fit：这一点（路程 hu，卫星横偏 − IMU 推算 z）和拟合差多少。最近 persist_m 的点都在同一边差超过
         persist_e_m 的一半、平均超过 persist_e_m，放开位置修正量（差²）的不确定度。
@@ -895,11 +930,13 @@ class ImuFirstGuide:
             return
         if p is None:
             p = self._persist = deque()
+            self._persist_start = hu
         p.append((hu, r))
-        while len(p) > 1 and hu - p[1][0] >= cfg.persist_m - 1e-9:
-            p.popleft()                                  # 只留最近 persist_m 的点
+        need = self._confirm_m(self._persist_start, cfg.persist_m)
+        while len(p) > 1 and hu - p[1][0] >= need - 1e-9:
+            p.popleft()                                  # 只留最近 need 的点
         mean = sum(v for _, v in p) / len(p)
-        if hu - p[0][0] >= cfg.persist_m - 1e-9 and abs(mean) > pe:
+        if hu - p[0][0] >= need - 1e-9 and abs(mean) > pe:
             P = self._fit['P']
             P[0][0] += mean * mean
             self.persists += 1
@@ -943,7 +980,7 @@ class ImuFirstGuide:
                     first_source=self.source, first_offset_deg=deg(self.offset),
                     first_offset_n=self.offset_n, first_offset_rejected=self.offset_rejected,
                     first_e=self.e, first_beta_deg=deg(self.beta), first_innovation=self.innovation,
-                    first_jumps=self.jumps, first_jumps_accepted=self.jumps_accepted, first_imu_only_s=round(self.imu_only_s, 2),
+                    first_jumps=self.jumps, first_jumps_accepted=self.jumps_accepted, first_small_jumps=self.small_jumps, first_imu_only_s=round(self.imu_only_s, 2),
                     first_rtk_fit=self.cfg.rtk_fit,
                     first_fit_points=self.fit_points, first_persists=self.persists,
                     first_rtk_accepted=self.rtk_accepted,
