@@ -2,7 +2,8 @@
 
 圆弧进线：只往前、按 Dubins 圆弧开到助跑起点车头已顺线，不停车接着助跑；半径就是 app 设的转弯半径（turn_radius，
 「进线直径按照app设置的来」）；圆弧后直线助跑默认 2 m、app 可调（entry_runup，11-28 用户「保持助跑2m」「这个助跑要在app可调」）；
-掉头尽量在场内一侧转（「圆弧在内场转，外场极限转完刚好接上2m助跑」）：几种走法里挑往线头外伸得最少的。后方空地不再影响
+挑走法（11-28 晚「转一圈后刚好接上起点助跑，而不是转过来还要去调整」）：往线头外伸得不比最少的多 ENTRY_ARC_OUTSIDE_EXTRA_M
+的走法里挑转得最少的（原来只挑伸得最少的，车停在线头、车头朝外时转 540°）。后方空地不再影响
 走法、放不下也照走（「车子又看不见，选择了圆弧，就直接走呀」）。车已顺着线、不用原地转
 （直着开进来 / 直着倒到助跑起点）照旧。原地转进线（entry_turn='pivot'）见 test_entry_choice。"""
 from dataclasses import replace
@@ -81,6 +82,11 @@ def runup_straight(sec):
     return sec.paint_from_m - (pieces[last].s0 + pieces[last].length)
 
 
+def entry_turn_rad(sec):
+    """接入（开喷前）所有圆弧转过的角度之和，rad。"""
+    return sum(abs(p.kappa) * p.length for p in sec.path.pieces if abs(p.kappa) > 1e-9 and p.s0 < sec.paint_from_m)
+
+
 _DUBINS_ALL = rp.dubins_all
 
 
@@ -120,11 +126,14 @@ class ArcEntry(unittest.TestCase):
                     secs, _, how = self.go(car, turn_radius=1.25, entry_space_m=.5, **kw)
                     self.assertEqual(how, 'arc')
                     self.assertEqual(len(secs), 1)
-                    self.assertAlmostEqual(runup_straight(secs[0]), runup or rp.RUN_UP_M, places=6)
+                    # 泪滴形的圈反打收尾时先直着 ENTRY_ARC_REVERSE_SETTLE_M 再接助跑（11-28 晚）
+                    got = runup_straight(secs[0])
+                    want = runup or rp.RUN_UP_M
+                    self.assertTrue(abs(got - want) < 1e-6 or abs(got - want - rp.ENTRY_ARC_REVERSE_SETTLE_M) < 1e-6, (got, want))
 
     def test_turns_on_the_field_side(self):
-        # 掉头尽量在场内一侧：车身往线头外伸得不比最短走法多；最远到助跑起点外一个半径再加车身（物理下限）。
-        # 画完线尾掉头往回最明显：直径 4 m 最短走法伸出线头外约 6.6 m，现在约 4.8 m（接入长一些）
+        # 往线头外伸得不比最少的走法（ENTRY_ARC_OUTSIDE_EXTRA_M = 0 时选的，即 11-28 白天的挑法）多 ENTRY_ARC_OUTSIDE_EXTRA_M，
+        # 转得不比它多；最远到助跑起点外一个半径再加车身、再加这点余量。画完线尾掉头往回：比最短走法伸出得少 1 m 以上
         def outside(secs):
             sec = secs[0]
             x0, y0, h0 = sec.path.pose(sec.paint_from_m)
@@ -137,15 +146,40 @@ class ArcEntry(unittest.TestCase):
             for car, spec in cars:
                 with self.subTest(radius=radius, car=car):
                     secs, _, _ = self.go(car, spec, turn_radius=radius)
-                    got = outside(secs)
-                    with mock.patch.object(rp, 'dubins_all', shortest_only):
-                        shortest = outside(self.go(car, spec, turn_radius=radius)[0])
-                    self.assertLessEqual(got, shortest + 1e-6)
-                    self.assertLess(got, rp.RUN_UP_M + NOZZLE[0] + radius + .65)
+                    with mock.patch.object(rp, 'ENTRY_ARC_OUTSIDE_EXTRA_M', 0.), \
+                            mock.patch.object(rp, 'ENTRY_ARC_REVERSE_SETTLE_M', 0.):
+                        least = self.go(car, spec, turn_radius=radius)[0]
+                    self.assertLessEqual(outside(secs), outside(least) + rp.ENTRY_ARC_OUTSIDE_EXTRA_M + 1e-6)
+                    self.assertLessEqual(entry_turn_rad(secs[0]), entry_turn_rad(least[0]) + 1e-6)
+                    self.assertLess(outside(secs), rp.RUN_UP_M + NOZZLE[0] + radius + .65 + rp.ENTRY_ARC_OUTSIDE_EXTRA_M)
         secs, _, _ = self.go(self.FAR, self.BACK, turn_radius=2.)
         with mock.patch.object(rp, 'dubins_all', shortest_only):
             shortest = outside(self.go(self.FAR, self.BACK, turn_radius=2.)[0])
         self.assertLess(outside(secs), shortest - 1.)
+
+    def test_at_the_line_head_facing_out_turns_one_loop(self):
+        # 11-28 南北线：刚画完反方向那条、喷头停在这条线头、车头朝外。原来（只挑伸得最少的）一般是 540°（一圈半）；
+        # 现在转得不比原来多、不超过约一圈，反打收尾的先直着 ENTRY_ARC_REVERSE_SETTLE_M 再接 2 m 助跑
+        def old_way(car, radius):
+            with mock.patch.object(rp, 'ENTRY_ARC_OUTSIDE_EXTRA_M', 0.), mock.patch.object(rp, 'ENTRY_ARC_REVERSE_SETTLE_M', 0.):
+                return self.go(car, turn_radius=radius)
+        for radius in (1.25, 1.5, 2.):
+            for side in (-.5, 0., .5):
+                with self.subTest(radius=radius, side=side):
+                    car = line_car(0., side, math.pi)
+                    secs, entry_m, how = self.go(car, turn_radius=radius)
+                    self.assertEqual(how, 'arc')
+                    self.assertLess(entry_turn_rad(secs[0]), math.radians(430.))
+                    old, old_m, _ = old_way(car, radius)
+                    self.assertLessEqual(entry_turn_rad(secs[0]), entry_turn_rad(old[0]) + 1e-6)
+                    self.assertIn(round(runup_straight(secs[0]), 6), (rp.RUN_UP_M, rp.RUN_UP_M + rp.ENTRY_ARC_REVERSE_SETTLE_M))
+        # 104045 那样（R 1.5 m、喷头在线头里侧 0.46 m）：原来 540°，现在一个圈、接入少 3 m 以上
+        car = line_car(0., -.46, math.pi)
+        secs, entry_m, _ = self.go(car, turn_radius=1.5)
+        old, old_m, _ = old_way(car, 1.5)
+        self.assertGreater(entry_turn_rad(old[0]), math.radians(500.))
+        self.assertLess(entry_turn_rad(secs[0]), math.radians(430.))
+        self.assertLess(entry_m, old_m - 3.)
 
     def test_no_pivot_needed_keeps_straight_in(self):
         # 车已顺着线：喷头在线头后面直接倒到助跑起点、在助跑起点后方直着开进来，圆弧、原地都一样
