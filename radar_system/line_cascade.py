@@ -111,7 +111,8 @@ def lateral_heading_step(cfg, e, distance, integral, target, line_yaw, offset, d
 # 直线上也听 IMU 的，靠 imu 走」，IMU 默认不漂。上面的 A/B 控制律里卫星从三处拧车头：IMU 与融合航向的偏移一直按
 # 10 s 低通跟着卫星测向学、横偏 1 cm 车头就偏约 0.5°（最多 3°、每秒最快 3°）、横偏积分。这里改成：
 #   1. 偏移 = 融合航向 − IMU 偏航，只在接管前学（车头几乎不转时取平均，离平均超过 offset_reject_deg 的样本丢掉），
-#      攒够 lock_samples 个就锁住，这条线上不再跟卫星测向变；
+#      攒够 lock_samples 个就锁住，这条线上不再跟卫星测向变；连续丢 offset_reject_lock 个（融合车头整段跳了一截）
+#      就用跳之前已攒的平均锁住（够 offset_min_samples 个），助跑里再按卫星轨迹对角度；
 #   2. 喷头横偏按「IMU 航向 × 走过的路」推算，卫星横偏只按距离尺度慢慢融进来（互补滤波），同时从卫星轨迹估出 IMU
 #      参考航向还差多少（β），车头目标把 β 减掉。每条线都要靠卫星轨迹重新对：10-06 上午 18 趟路线 27 段直线实测，
 #      双天线测向比实际走出来的方向偏 −0.66～+0.63°（往东 −0.2°、往西 +0.2°，跟方向有关，平均不掉），IMU 与实际
@@ -163,6 +164,13 @@ class ImuFirstConfig:
     offset_reject_deg: float = 0.5   # 学偏移时离当前平均超过它的样本丢掉（卫星测向跳了）
     offset_min_samples: int = 10     # 攒够这么多才开始丢
     lock_samples: int = 50           # 攒够这么多（50 Hz 约 1 s）锁住偏移，开始推算
+    # 已攒够 offset_min_samples、又连续丢这么多个（50 Hz 约 0.2 s）且丢的彼此差 ≤ offset_reject_deg：融合车头整段跳了
+    # 一截，不是零星一两帧、也不是来回乱抖（乱抖照旧丢、不锁）。用跳之前攒的
+    # 平均锁住开始推算（source partial），角度误差交给助跑里的卫星轨迹拟合（runup_fit）。原来一直丢、一直不锁：
+    # 2026-11-28 054118 圆弧进线出来攒到 24 个，线头前 1.86 m 融合车头跳 +0.73°（σyaw 1.89 → 0.89 那一拍的位移校正），
+    # 0.81 m 处又跳回 −0.67°，中间 105 个样本全丢，线头前 0.57 m 才锁住接管，接管后转向 ±4°/s 摆一下，线头后偏到
+    # −2.45 cm；跳回来以后的平均（−17.51°）和跳之前（−17.53°）一样
+    offset_reject_lock: int = 10
     # 车头转得比它快的样本不学偏移（挡原地转）。原来 2°/s（怕卫星测向比 IMU 晚）：10-06 晚 9 趟实车融合航向和 IMU 对
     # 陀螺回归，滞后 −4～+2 ms、高频差 0.02–0.03°（融合本来就用同一个陀螺推），不用挡；而助跑起步车头来回甩 3–5°/s、
     # 峰值 10°/s，2°/s 把样本大多丢掉，偏移喷线后 0.4–1.4 m 才锁住，线头 1 m 多由原路径跟踪开，跟着来回摆
@@ -427,7 +435,7 @@ class ImuFirstConfig:
             raise ValueError('rtk_trim、rtk_fit 必须是 True 或 False')
         if self.rtk_trim and self.rtk_fit:
             raise ValueError('rtk_trim 和 rtk_fit 只能开一个')
-        for name in ('offset_min_samples', 'lock_samples', 'baseline_bad_frames', 'fit_min_sats', 'fit_full_sats',
+        for name in ('offset_min_samples', 'lock_samples', 'offset_reject_lock', 'baseline_bad_frames', 'fit_min_sats', 'fit_full_sats',
                      'fit_quality_frames', 'antenna_offset_samples'):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(name + ' 必须是正整数')
@@ -446,8 +454,10 @@ class ImuFirstGuide:
         self.offset = None           # 融合航向 − IMU 偏航，rad
         self.offset_n = 0
         self.offset_rejected = 0
+        self._reject_run = 0         # 连续丢了几个（彼此对得上的）
+        self._reject_ref = None      # 这一串丢的第一个
         self.locked = False
-        self.source = None           # learned 这段学的 / partial 基线坏了用已攒的
+        self.source = None           # learned 这段学的 / partial 基线坏了或融合车头跳了，用已攒的
         self.e = None                # 喷头横偏估计，m（线左为正）
         self.beta = 0.0              # 真实车头 − IMU 参考航向（偏航 + 偏移），rad
         self.mode = 'rtk'            # rtk：卫星在修正；imu：卫星和推算对不上，只按 IMU
@@ -531,7 +541,16 @@ class ImuFirstGuide:
             d = wrap(difference - self.offset)
             if self.offset_n >= cfg.offset_min_samples and abs(d) > cfg.offset_reject_deg * DEG:
                 self.offset_rejected += 1
+                # 丢的样本彼此也对得上（同一截跳变）才连着数；来回乱跳的从这一个重新数
+                if self._reject_run and abs(wrap(difference - self._reject_ref)) <= cfg.offset_reject_deg * DEG:
+                    self._reject_run += 1
+                else:
+                    self._reject_run, self._reject_ref = 1, wrap(difference)
+                if self._reject_run >= cfg.offset_reject_lock:
+                    # 融合车头整段跳了：用跳之前攒的锁住（见 ImuFirstConfig.offset_reject_lock）
+                    self.locked, self.source = True, 'partial'
                 return False
+            self._reject_run = 0
             self.offset_n += 1
             self.offset = wrap(self.offset + d / self.offset_n)
         if self.offset_n >= cfg.lock_samples:

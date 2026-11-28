@@ -52,6 +52,24 @@ class Guide(unittest.TestCase):
         self.assertAlmostEqual(g.offset, .10 + .001 * 39 / 50, places=9)
         self.assertFalse(g.learn_offset(.2, 0.))             # 锁住以后不再跟卫星测向变
 
+    def test_offset_locks_on_what_it_has_when_fused_heading_steps(self):
+        # 11-28 054118：攒到 24 个后融合车头整段跳了 +0.73°，原来一直丢、线头前 0.57 m 才锁
+        g = ImuFirstGuide()
+        for _ in range(24):
+            g.learn_offset(.10, 0.)
+        for _ in range(ImuFirstConfig().offset_reject_lock - 1):
+            self.assertFalse(g.learn_offset(.10 + .73 * DEG, 0.))
+        self.assertFalse(g.locked)
+        self.assertTrue(g.learn_offset(.10, 0.))             # 中间接上一个：连续计数清零
+        for _ in range(ImuFirstConfig().offset_reject_lock - 1):
+            g.learn_offset(.10 + .73 * DEG, 0.)
+        self.assertFalse(g.locked)
+        g.learn_offset(.10 + .73 * DEG, 0.)
+        self.assertTrue(g.locked)
+        self.assertEqual(g.source, 'partial')
+        self.assertEqual(g.offset_n, 25)
+        self.assertAlmostEqual(g.offset, .10, places=9)      # 用跳之前攒的
+
     def test_rtk_track_teaches_heading_error_beta(self):
         g, out = guide_on_line(beta_true=.5 * DEG)
         self.assertAlmostEqual(g.beta, .5 * DEG, delta=.02 * DEG)
