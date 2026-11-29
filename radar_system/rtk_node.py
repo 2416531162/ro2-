@@ -491,6 +491,12 @@ class RtkNode(Node):
 
 
 def main():
+    import user_rules
+    if user_rules.POSITION_SOURCE == 'total_station':
+        # 全站仪定位（user_rules.POSITION_SOURCE，2026-11-29 用户「不用卫星，用全站仪」）：rtk 服务改跑全站仪节点，
+        # 部署脚本、服务名不变；卫星接收机、NTRIP 都不开
+        import total_station_node
+        return total_station_node.main()
     p = argparse.ArgumentParser(description='UM982 RTK 节点')
     p.add_argument('--port', default=os.environ.get('RK3588_RTK_PORT', DEFAULT_PORT))
     p.add_argument('--baud', type=int, default=921600)
