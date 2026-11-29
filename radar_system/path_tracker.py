@@ -655,6 +655,7 @@ class PathTracker:
         self._hint = None
         self._v_prev = 0.0
         self._creep_from = None
+        self.transit_launch = False     # 不喷的前进接入 / 转场段（SectionTracker 设）：起步不要求贴线才提速（user_rules.TRANSIT_LAUNCH_ALIGN）
         self._settle = None             # 起步先稳再纠偏（launch_settle_*）：{'calm', 'done', 'blend'}，每次起步重来
         self._kfb = 0.0
         self._sum2 = self._n = self._max = 0.0
@@ -1447,10 +1448,12 @@ class PathTracker:
                 and abs(getattr(pose, 'yaw_rate', math.inf) - self.cfg.steer_gain * self._executing_wz())
                 < math.radians(cfg.launch_settle_rate_deg_s))
         aligned=trusted and abs(e)<=cfg.launch_release_e_m and abs(he)<=math.radians(cfg.launch_release_heading_deg)
-        S['calm'] = S['calm'] + dt if calm and (aligned or not straight) else 0.0
+        # 不喷的前进接入 / 转场（user_rules.TRANSIT_LAUNCH_ALIGN）：不要求贴线，收稳一次就放，交接中不收回
+        transit=self.transit_launch and not rules.TRANSIT_LAUNCH_ALIGN
+        S['calm'] = S['calm'] + dt if calm and (aligned or not straight or transit) else 0.0
         # 正式喷线沿用恒速；曲线保留原交接。直线不再因为走满 1 m 就带着大偏差提速。
         boundary=self._active_paint_window(now_s) is not None or not straight and started>=cfg.launch_settle_max_m
-        S['done'] = boundary or (started>=cfg.launch_settle_min_m and S['calm']>=cfg.launch_settle_calm_s-1e-9)
+        S['done'] = (transit and S['done']) or boundary or (started>=cfg.launch_settle_min_m and S['calm']>=cfg.launch_settle_calm_s-1e-9)
 
     def _executing_wz(self):
         """此刻车上正在执行的下发角速度（delay_s 之前下发、还在生效的那条）；还没有就当 0（刚从停着起步）。"""
@@ -3004,6 +3007,7 @@ class SectionTracker:
             tracker.reverse_straight=reverse_straight
             if reverse_straight:tracker.set_nozzle(cfg.track_x_m,0.)
             tracker._arc_work_role=getattr(sec,'field_role',None)!='transit'
+            tracker.transit_launch=sec.direction>0 and getattr(sec,'field_role',None)=='transit'
             tracker.constant_straight_speed = constant_straight_speed
             mark=getattr(sec,'paint_from_m',0.)
             end = sec.path.length if sec.paint_to_m is None else sec.paint_to_m
