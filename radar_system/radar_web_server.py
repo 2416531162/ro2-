@@ -145,8 +145,8 @@ def snapshot_state():
     return snapshot
 
 
-def pump_blocker():
-    """开启/续租必须能看见底盘安全状态，急停和故障不会自动恢复开泵。"""
+def pump_safety_blocker():
+    """底盘安全联锁：看不见底盘状态、急停、故障时不能开泵，也不能切真实输出。"""
     if bridge_node is None or not bridge_node.motion.fresh():
         return 'chassis_stale'
     with bridge_node.motion.lock:
@@ -157,6 +157,16 @@ def pump_blocker():
         return 'fault'
     if motion.get('mode') not in ('IDLE', 'MANUAL', 'NAVIGATION'):
         return 'chassis_stale'
+    return None
+
+
+def pump_blocker():
+    """开启/续租必须能看见底盘安全状态，急停和故障不会自动恢复开泵。"""
+    reason = pump_safety_blocker()
+    if reason:
+        return reason
+    with bridge_node.motion.lock:
+        motion = dict(bridge_node.motion.state)
     if motion.get('mode')=='NAVIGATION':
         with data_lock:
             line=dict(state.get('line',{}));paint=dict(state.get('paint',{}))
@@ -826,8 +836,11 @@ class RadarHTTPHandler(http.server.BaseHTTPRequestHandler):
                 elif kind == 'push':
                     slow(cmd, lambda enabled=cmd['enabled']: motion_push(enabled))
                 elif kind == 'pump':
-                    if cmd['action']=='mode' and cmd['enabled'] and not configuration_allowed(snapshot_state(),time.monotonic()):
-                        ok,message=False,'请先停车并结束当前作业，再开启真实驱动'
+                    if cmd['action']=='mode' and cmd['enabled']:
+                        # 2026-11-28 用户：手动关了水泵，自动作业就不再开；手动点打开要随时生效，作业行驶中也一样。
+                        # 切真实输出本身不开泵：作业中仍按每拍喷线资格开关，停车时仍要操作员手动开泵。
+                        # 只看底盘安全联锁，不看喷线资格（两条线之间 paint_protected 也要能打开）。
+                        ok, message = PUMP.command(session, cmd, pump_safety_blocker())
                     else:
                         blocker = pump_manual_blocker() if cmd['action']=='set' and cmd['enabled'] else pump_blocker()
                         ok, message = PUMP.command(session, cmd, blocker)

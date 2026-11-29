@@ -144,6 +144,26 @@ class Timing(unittest.TestCase):
         self.assertIs(rec['paint']['painting'], False)
 
 
+class WebPump(unittest.TestCase):
+    """web 端水泵联锁（radar_web_server.pump_blocker，不导入 ROS，同 test_pump_reopen）按 paint.pump 判。"""
+    def blocker(self, **paint):
+        import threading
+        from types import SimpleNamespace as NS
+        from test_pump_reopen import BLOCKERS
+        motion = NS(fresh=lambda: True, lock=threading.Lock(), state=dict(mode='NAVIGATION', healthy=True))
+        scope = dict(bridge_node=NS(motion=motion), data_lock=threading.Lock(),
+                     state=dict(line=dict(task='route', phase='RUNNING'), paint=dict(paint, _rx_monotonic=100.)),
+                     time=NS(monotonic=lambda: 100.))
+        exec(BLOCKERS, scope)
+        return scope['pump_blocker']()
+
+    def test_pump_flag_wins_and_old_line_node_falls_back(self):
+        self.assertIsNone(self.blocker(painting=False, pump=True, paint_blocked='not_painting'))    # 提前开 / 推迟关
+        self.assertEqual(self.blocker(painting=True, pump=False, paint_blocked=None), 'paint_protected')
+        self.assertIsNone(self.blocker(painting=True))                                               # 旧 line_node
+        self.assertEqual(self.blocker(painting=False, paint_blocked='not_painting'), 'not_painting')
+
+
 class Command(unittest.TestCase):
     def parse(self, **kw):
         return app_link.parse_command(json.dumps(dict(type='route', action='pump_timing', **kw)))
