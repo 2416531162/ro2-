@@ -25,7 +25,7 @@
 喷头位置  nozzle_x 是数时喷头在车中线上、后轴中点前这么多米（共享配置 drive.nozzle_x_m）；是 (前, 左) 二元组时喷头
           可以在侧面（app 的「对准点」，2026-10-02 用户：喷头在右天线右 25 cm），连线路线见 _side_cover。
 开始作业  （app 的 start_current，plan_current）路线不分起点终点：从离车最近的地方开始、跑完整条（圆、闭合路线绕完整圈
-          回到起步处，开放路线从近的那一头画到另一头），见 start_from_nearest；差速车进线按 app 选的 entry_turn（_entry）：
+          回到起步处，开放路线从接入省时的那一头画到另一头），见 start_from_nearest；差速车进线按 app 选的 entry_turn（_entry）：
           车已顺着线就直着开进来 / 直着倒到助跑起点；要转时圆弧（默认）按 app 设的转弯半径开上线，原地转照原来。
 接入      路点折线和圆：从车当前位姿到路线起点（第 1 个路点、车头朝第 1 段方向；圆为最南点）用 Dubins
           最短路径：半径 turn_radius 的圆弧 + 直线 + 圆弧，或三段圆弧。只前进，不倒车。
@@ -1495,13 +1495,32 @@ def _start_cost(start, car, min_radius, nozzle_x):
     return dist / 0.5 + (abs(wrap(to_g - yaw)) + abs(wrap(h0 - to_g))) / 0.8
 
 
+def _open_entry_cost(run, car, min_radius, body, nozzle_x, start):
+    """开放路线从 run 的第 1 个点开始画时，接入大概要多久（秒，只用来挑从哪头开始）。差速车按 plan_current 真要走的进线
+    （_entry：app 选的 entry_turn、转弯半径、助跑）用 entry_seconds 估，和圆挑起点同一套；阿克曼车按 _start_cost。
+    这一头画不成（路线几何不对）为无穷大，两头都画不成时由 plan_current 照常报错。"""
+    if nozzle_x is None:
+        return _start_cost(start, car, min_radius, None)
+    try:
+        if run.kind == 'path':
+            first = _pivot_route_sections(run, min_radius, nozzle_x)[0][0]
+        else:
+            first = (1,) + loop_pieces(run, min_radius)
+        bare = (1, first[1], [])
+        sections = _entry(bare, car, nozzle_x, _entry_fn(bare, car, nozzle_x), run.entry_turn, run.turn_radius,
+                          run.entry_runup_m, body)[0]
+    except ValueError:
+        return math.inf
+    return entry_seconds(sections, car[2])
+
+
 def start_from_nearest(spec, car_pose, min_radius, *, body=None, nozzle_x=None):
     """开始作业跑的路线：路线不分起点终点，从离车最近的地方开始、跑完整条（2026-10-01 用户：「点击开始作业，
     就直接在车最近的路线开始走，跑完所有轨迹」）。返回换过起点的 RouteSpec，原来的图纸不变：
       圆            从离压线点（差速车喷头）最近的那一点开始（start_angle），绕完 laps 圈回到这一点；
       闭合连线      从离压线点最近的那条边上的垂足开始（离拐角不到 START_SNAP_M 就从拐角），绕完 laps 圈回到这里；
       闭合路点折线  从最近的路点开始（拐角有圆弧，不在边中间插点）；
-      开放连线、路点折线  从离压线点近的那一头开始画完整条线：近的是最后一点就把点倒过来（反着画）。
+      开放连线、路点折线  两头里挑接入省时的那一头开始画完整条线，是最后一点就把点倒过来（反着画），见 _open_entry_cost。
     差不多一样近（START_TIE_M 以内，比如喷头停在圆心）时挑接入最省事的。"""
     mx, my = _marker(spec, body, nozzle_x)
     x, y, yaw = car_pose
@@ -1577,10 +1596,16 @@ def start_from_nearest(spec, car_pose, min_radius, *, body=None, nozzle_x=None):
             sx, sy = order[0]
             cands.append((math.hypot(px - sx, py - sy), replace(spec, points=tuple(order)), leg_start(order)))
     elif len(spec.points) >= 2:
+        # 开放路线两头（2026-11-29 用户「根据小车和线路的相对位置，自动选择开始画线的端点」，选「按接入用时」，
+        # 改 10-01「从离车近的那一头开始」）：两头各按真要走的进线估时，挑省时的；一样快时挑离压线点近的。
+        # 车停在线头后面、顺着线，就从这头开始，即使另一头更近；车在线旁顺着线朝哪头，一般就去那头掉头开始画
         pts = tuple(tuple(map(float, p)) for p in spec.points)
+        runs = []
         for order in (pts, pts[::-1]):
-            cands.append((math.hypot(px - order[0][0], py - order[0][1]), replace(spec, points=order),
-                          leg_start(order)))
+            run = replace(spec, points=order)
+            runs.append((round(_open_entry_cost(run, car_pose, min_radius, body, nozzle_x, leg_start(order)), 6),
+                         math.hypot(px - order[0][0], py - order[0][1]), run))
+        return min(runs, key=lambda c: c[:2])[2]
     else:
         return spec
     best = min(c[0] for c in cands)
