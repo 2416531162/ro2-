@@ -312,7 +312,8 @@ def route_geometry_cases():
 
 
 def route_start_cases():
-    """开始作业（plan_current：从离车最近处开始、跑完整条路线）与 app RouteStart.kt 的对照样例。"""
+    """开始作业（plan_current：从离车最近处开始、跑完整条路线；开放路线两头按接入用时挑，或带 start_end 手动选）
+    与 app RouteStart.kt 的对照样例。"""
     line = dict(kind='path', points=[[0, 0], [10, 0]], closed=False, cruise=0.8)
     legs = dict(kind='path', points=[[0, 0], [20, 0], [20, 10]], closed=False, cruise=0.5)
     rect = dict(kind='path', points=[[0, 0], [10, 0], [10, 5], [0, 5]], closed=True, cruise=0.8)
@@ -350,14 +351,28 @@ def route_start_cases():
         ('对准点 矩形 圆弧掉头', dict(rect, turn='arc', turn_radius=1.5), [4.7, 0.36, 0.0], PIVOT_RADIUS, SIDE_NOZZLE),
         ('对准点 圆 顺时针', circle, [2.5, -0.3, -math.pi / 2], PIVOT_RADIUS, SIDE_NOZZLE),
         ('对准点 圆 逆时针', dict(circle, radius=3.0, clockwise=False), [3.0, 0.0, math.pi / 2], PIVOT_RADIUS, SIDE_NOZZLE),
+        # 2026-11-29 开放路线两头按接入用时挑（原来只看哪头近）、开始确认框里手动选从哪头开始（start_end）
+        ('直线 中间偏 1 号点 车头朝 2 号点', line, [4.6, 0.0, 0.0], PIVOT_RADIUS, d),
+        ('直线 中间偏 2 号点 车头朝 1 号点', line, [5.4, 0.0, math.pi], PIVOT_RADIUS, d),
+        ('对准点 直线 线旁 车头朝 2 号点', line, [4.6, 1.0, 0.0], PIVOT_RADIUS, SIDE_NOZZLE),
+        ('对准点 折线 原地转进线 车头朝终点', dict(legs, entry_turn='pivot'), [9.0, 1.0, 0.0], PIVOT_RADIUS, SIDE_NOZZLE),
+        ('阿克曼 直线 中间朝 2 号点', line, [4.8, 0.0, 0.0], ack, None),
+        ('手动 直线 从最后一个点', line, [-1.5, 0.0, 0.0], PIVOT_RADIUS, d, 'last'),
+        ('手动 直线 从第 1 个点', line, [9.0, 0.0, 0.0], PIVOT_RADIUS, d, 'first'),
+        ('手动 对准点 折线 从最后一个点', legs, [-0.5, 0.5, 0.0], PIVOT_RADIUS, SIDE_NOZZLE, 'last'),
+        ('手动 自动', line, [9.0, 0.0, 0.0], PIVOT_RADIUS, d, 'auto'),
+        ('手动 矩形没有端点', rect, [4.7, -0.1, 0.0], PIVOT_RADIUS, d, 'first'),
     ]
     out = []
-    for name, raw, car, radius, nozzle in cases:
+    for name, raw, car, radius, nozzle, *rest in cases:
+        start_end = rest[0] if rest else 'auto'
         spec = route_plan.parse_spec(raw)
         forward, side = route_plan.nozzle_point(nozzle) if nozzle is not None else (None, 0.0)
         case = dict(name=name, route=spec.to_dict(digits=6), car=car, radius=radius, nozzle=forward, side=side, body=list(BODY))
+        if rest:
+            case['start_end'] = start_end
         try:
-            sections, entry = route_plan.plan_current(spec, tuple(car), radius, body=BODY, nozzle_x=nozzle)
+            sections, entry = route_plan.plan_current(spec, tuple(car), radius, body=BODY, nozzle_x=nozzle, start_end=start_end)
             case.update(entry_m=entry, error=None, sections=[
                 dict(direction=s.direction, start=list(s.path.pieces[0].pose(0.0)),
                      pieces=[[p.length, p.kappa] for p in s.path.pieces]) for s in sections])
