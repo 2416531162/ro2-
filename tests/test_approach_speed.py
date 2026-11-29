@@ -116,7 +116,8 @@ class ApproachSpeed(unittest.TestCase):
         r = Section(-1, Route((0., 0., math.pi), [(1., 0.)]))
         label_sections([a, r, b], 6.5, .8)
         self.assertEqual((a.field_role, a.cruise_mps), ('transit', 1.5))
-        self.assertEqual((r.field_role, r.cruise_mps), ('transit', .8))     # 倒车段按倒车速度封顶（SectionTracker）
+        # 倒车段按倒车速度 1 m/s，不跟画线速度（11-29 用户「倒车都改成1m」；SectionTracker 再按 reverse_mps 封顶）
+        self.assertEqual((r.field_role, r.cruise_mps), ('transit', 1.))
         self.assertEqual((b.field_role, b.cruise_mps, b.entry_speed_mps), ('paint', .8, 1.5))
         self.assertAlmostEqual(b.paint_from_m, .5)
 
