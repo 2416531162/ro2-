@@ -175,6 +175,7 @@ LINE_ACTIONS = ('stop',)
 ROUTE_ACTIONS = ('set', 'start', 'start_current', 'clear', 'pause', 'preview', 'resume', 'rework', 'field_start', 'imu_hold', 'end', 'speed',
                  'orient', 'track_lag')
 TRACK_LAG_LIMITS_DEG = (0.1, 1.0)      # 同 user_rules.TRACK_LAG_MANUAL_MIN_DEG / MAX_DEG（这里不 clamp，超出直接拒绝）
+START_ENDS = ('auto', 'first', 'last')   # 同 route_plan.START_ENDS：开始作业开放路线从哪头画（app 开始确认框里选）
 STRAIGHT_ACTIONS = ('go', 'stop')
 NETWORK_MODES = ('hotspot', 'client')     # 车自己发热点 / 连现场 WiFi（car_network.py）
 RTK_STALE_S = 2.0      # /gnss/status 2 Hz
@@ -378,6 +379,13 @@ def parse_command(text):
                 if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or abs(v) > limit:
                     raise CommandError('nozzle.%s 必须在 ±%g m 以内' % (key, limit))
             out['nozzle'] = {'forward': float(n['forward']), 'right': float(n['right'])}
+        if 'start_end' in msg:
+            # 开放路线从哪头开始（2026-11-29）：auto 车端按接入用时挑，first / last 从第 1 个 / 最后一个点开始；只有开始作业带
+            if action != 'start_current':
+                raise CommandError('start_end 只用于开始作业（start_current）')
+            if msg['start_end'] not in START_ENDS:
+                raise CommandError('start_end 必须是 ' + '/'.join(START_ENDS))
+            out['start_end'] = msg['start_end']
         if action in ('set', 'start', 'start_current') and 'route' in msg:
             import route_plan   # 结构和取值范围在这里挡住；画得成画不成由 line_node 判断
             try:

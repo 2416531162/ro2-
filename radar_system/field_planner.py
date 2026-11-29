@@ -840,6 +840,15 @@ def plan(job,start,cfg):
     strokes,manual=parse_strokes(job.get('elements'),requested)
     groups=[stroke_options(s,cfg,planes) for s in strokes]
     if execution_order=='drawing':groups=[[v for v in group if not v['reverse']] for group in groups]
+    # 从哪头开始（可选 job.start_end，route_plan.START_ENDS，2026-11-29 用户「自动或手动选择开始画线的端点」）：只有一条线
+    # 或一段弧的图纸（如两点虚线）能手动选，first 从图形起点（折线第 1 个点、弧的起角）画、last 反着画；auto 由规划挑
+    start_end=job.get('start_end','auto')
+    if start_end not in rp.START_ENDS:raise ValueError('起点选择无效')
+    if start_end!='auto':
+        if len(strokes)!=1 or strokes[0]['kind']=='circle':raise ValueError('只有一条线或一段弧的图纸能选从哪头开始')
+        chosen=[v for v in groups[0] if v['reverse']==(start_end=='last')]
+        if groups[0] and not chosen:raise ValueError('%s 不能从这头画（喷头在侧面，这个方向转不过来），请选另一头或自动'%strokes[0]['name'])
+        groups=[chosen]
     bad=[s['name'] for s,g in zip(strokes,groups) if not g]
     if bad:raise ValueError('当前喷头/底盘尺寸无法准确跟踪：'+'、'.join(bad))
     if execution_order=='corner':
@@ -884,7 +893,7 @@ def plan(job,start,cfg):
             outside.append(dict(element_id='turn',role='turn',outside_m=peak,body=corner_positions(witness,cfg.body)))
     # 排序时绕圈切进圆弧的外伸按空地以内算（loop_entry），报告按实际最大外伸
     peak=max([score[1]]+[o['outside_m'] for o in outside])
-    return dict(version=1,execution_order=execution_order,objective='inside_then_time',wet_paint_considered=False,global_optimum=False,
+    return dict(version=1,execution_order=execution_order,start_end=start_end,objective='inside_then_time',wet_paint_considered=False,global_optimum=False,
                 turn=cfg.turn,turn_radius=cfg.turn_radius if cfg.turn=='arc' else cfg.radius if cfg.turn=='lock' else None,
                 pivot_count=len(pivots),reverse_count=sum(m['section'].direction<0 for m in motions),
                 selection_mode='selected' if requested is not None else 'all',

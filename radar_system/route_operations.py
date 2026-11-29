@@ -375,7 +375,7 @@ class RouteOperations:
             raise ValueError('没有进行中的任务')
         old = self.record, self.execution
         fresh = self.new_record(sections, kind=r['kind'], label=r['label'])
-        for key in ('id', 'started_at', 'cruise', 'route_nozzle'):
+        for key in ('id', 'started_at', 'cruise', 'route_nozzle', 'start_end'):
             if key in r:
                 fresh[key] = r[key]
         fresh['reentries'] = r.get('reentries', 0) + 1

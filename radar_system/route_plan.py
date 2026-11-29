@@ -107,6 +107,9 @@ NEAR_START_M = 0.5           # 「开始作业」：差速车喷头离起点（�
                              # （runup_entry），更远按 pivot_entry 开到起点前 ENTRY_LEAD_M 对正
 START_TIE_M = 0.05           # 离车差不多一样近（差这么多以内）的起点里挑接入最省事的（如喷头停在圆心）
 START_SNAP_M = 0.3           # 闭合连线离车最近处离拐角不到这么远就从拐角开始，不留一小截再拐
+# 开始作业开放路线从哪头画（2026-11-29 用户「自动或手动选择开始画线的端点」，app 开始确认框里选，只管这一次作业）：
+#   auto  两头按接入用时挑（start_from_nearest）；first 从第 1 个点画到最后一个点；last 从最后一个点反着画到第 1 个点
+START_ENDS = ('auto', 'first', 'last')
 TURN_RADIUS_RANGE = (1.0, 20.0)
 CIRCLE_RADIUS_RANGE = (0.5, 100.0)
 CRUISE_RANGE = rules.CRUISE_RANGE
@@ -1514,14 +1517,22 @@ def _open_entry_cost(run, car, min_radius, body, nozzle_x, start):
     return entry_seconds(sections, car[2])
 
 
-def start_from_nearest(spec, car_pose, min_radius, *, body=None, nozzle_x=None):
+def start_from_nearest(spec, car_pose, min_radius, *, body=None, nozzle_x=None, start_end='auto'):
     """开始作业跑的路线：路线不分起点终点，从离车最近的地方开始、跑完整条（2026-10-01 用户：「点击开始作业，
     就直接在车最近的路线开始走，跑完所有轨迹」）。返回换过起点的 RouteSpec，原来的图纸不变：
       圆            从离压线点（差速车喷头）最近的那一点开始（start_angle），绕完 laps 圈回到这一点；
       闭合连线      从离压线点最近的那条边上的垂足开始（离拐角不到 START_SNAP_M 就从拐角），绕完 laps 圈回到这里；
       闭合路点折线  从最近的路点开始（拐角有圆弧，不在边中间插点）；
       开放连线、路点折线  两头里挑接入省时的那一头开始画完整条线，是最后一点就把点倒过来（反着画），见 _open_entry_cost。
-    差不多一样近（START_TIE_M 以内，比如喷头停在圆心）时挑接入最省事的。"""
+    差不多一样近（START_TIE_M 以内，比如喷头停在圆心）时挑接入最省事的。
+    start_end（START_ENDS）：app 手动选了从哪头开始（first / last）就照它，只有开放路线能选；auto 按上面挑。"""
+    if start_end not in START_ENDS:
+        raise ValueError('起点选择无效')
+    if start_end != 'auto':
+        if spec.kind == 'circle' or spec.closed or len(spec.points) < 2:
+            raise ValueError('圆和闭合路线没有端点，不能选从哪头开始')
+        pts = tuple(tuple(map(float, p)) for p in spec.points)
+        return replace(spec, points=pts if start_end == 'first' else pts[::-1])
     mx, my = _marker(spec, body, nozzle_x)
     x, y, yaw = car_pose
     px, py = nozzle_at(x, y, yaw, mx, my)
@@ -1714,7 +1725,8 @@ def _planned_sections(entry, route, name):
     return result
 
 
-def plan_current(spec, car_pose, min_radius, *, body=None, max_entry_m=MAX_ENTRY_M, nozzle_x=None, info=None):
+def plan_current(spec, car_pose, min_radius, *, body=None, max_entry_m=MAX_ENTRY_M, nozzle_x=None, info=None,
+                 start_end='auto'):
     """开始作业：从离车最近的地方开始、跑完整条路线（见 start_from_nearest）。返回 ([path_tracker.Section, …], 接入路程米)。
 
     差速车（nozzle_x 不为 None）：进线按路线的 entry_turn（_entry：车已顺着线、不用原地转就直着开进来 / 直着倒到助跑起点；
@@ -1723,9 +1735,10 @@ def plan_current(spec, car_pose, min_radius, *, body=None, max_entry_m=MAX_ENTRY
     info 给一个 dict 时填进 arc_turns：差速车连线路线圆弧掉头的急弯数（其余为 0）；差速车另填 entry_turn：
     'straight' 顺线直进 / 直倒、'pivot' 原地转进线、'arc' 圆弧进线。
     开机第一条和其他各条一样（2026-11-27 删掉空跑和跨线记忆，助跑照常 RUN_UP_M）。
+    start_end：开放路线从哪头开始（START_ENDS，app 手动选的；auto 按 start_from_nearest 挑）。
     """
     from path_tracker import Path, Section
-    run = start_from_nearest(spec, car_pose, min_radius, body=body, nozzle_x=nozzle_x)
+    run = start_from_nearest(spec, car_pose, min_radius, body=body, nozzle_x=nozzle_x, start_end=start_end)
     if nozzle_x is None:
         return plan(run, car_pose, min_radius, body=body, max_entry_m=max_entry_m, info=info)
     if info is not None:

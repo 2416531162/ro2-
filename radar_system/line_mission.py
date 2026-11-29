@@ -13,6 +13,7 @@ stop 停止任何任务（App 的 line.stop）；到终点、偏离、定位丢�
 """
 import csv
 import dataclasses
+import functools
 import json
 import math
 import os
@@ -996,7 +997,16 @@ class LineMission:
             route_nozzle = dict(forward=float(nozzle['forward']), right=float(nozzle['right']))
         else:
             route_nozzle = dict(forward=self.nozzle[0], right=-self.nozzle[1])
-        planner = route_plan.plan_current if cmd.get('cmd') == 'route_start_current' else route_plan.plan
+        # 开放路线从哪头开始（app 开始确认框里手动选的，2026-11-29）：只有开始作业（start_current）带；记进任务，重新接入照用
+        start_end = cmd.get('start_end', 'auto')
+        if start_end not in route_plan.START_ENDS:
+            return False, '起点选择无效'
+        if cmd.get('cmd') == 'route_start_current':
+            planner = functools.partial(route_plan.plan_current, start_end=start_end)
+        elif start_end != 'auto':
+            return False, '从图纸起点开始时不能再选从哪头开始'
+        else:
+            planner = route_plan.plan
         try:
             spec = self._route_local()
             sections, entry_m, tracker, info = self._plan_route(spec, pose, planner, route_nozzle, spec.cruise)
@@ -1006,7 +1016,8 @@ class LineMission:
         if not ok:
             return False, why
         try:
-            self.operations.begin(sections, entry_m=entry_m, cruise=spec.cruise, **({'route_nozzle': route_nozzle} if route_nozzle else {}))
+            self.operations.begin(sections, entry_m=entry_m, cruise=spec.cruise, **({'route_nozzle': route_nozzle} if route_nozzle else {}),
+                                  **({'start_end': start_end} if start_end != 'auto' else {}))
         except ValueError as exc:
             return False, str(exc)
         self.tracker, self.task, self.cruise = tracker, 'route', spec.cruise
@@ -1081,8 +1092,8 @@ class LineMission:
         cruise = r.get('cruise') or self.cruise
         try:
             spec = self._route_local()
-            sections, entry_m, tracker, _ = self._plan_route(spec, pose, route_plan.plan_current,
-                                                             r.get('route_nozzle'), cruise)
+            planner = functools.partial(route_plan.plan_current, start_end=r.get('start_end', 'auto'))
+            sections, entry_m, tracker, _ = self._plan_route(spec, pose, planner, r.get('route_nozzle'), cruise)
         except ValueError:
             self._reentry = None
             return False
@@ -1497,6 +1508,9 @@ class LineMission:
                                                  route_nozzle=True,
                                                  # 差速车连线路线急弯可选的转法（路线的 turn 字段；圆弧掉头按 turn_radius 绕）
                                                  turns=list(route_plan.TURNS),
+                                                 # 开始作业可以带 start_end 选开放路线从哪头画、场地图纸只有一条线时 job.start_end
+                                                 # 同样（2026-11-29）；旧车端不认，app 看这一项再显示
+                                                 start_ends=list(route_plan.START_ENDS),
                                                  pivot_rate=self.geo.pivot_rate_rad_s,
                                                  pivot_accel=self.geo.pivot_accel_rad_s2,
                                                  accel=self.path_cfg.accel_mps2,
