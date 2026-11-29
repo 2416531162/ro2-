@@ -1175,6 +1175,9 @@ ENTRY_ARC_STEP_M = 0.05
 ENTRY_ARC_OUTSIDE_EXTRA_M = rules.ENTRY_ARC_OUTSIDE_EXTRA_M
 ENTRY_ARC_TURN_TIE_RAD = math.radians(rules.ENTRY_ARC_TURN_TIE_DEG)
 ENTRY_ARC_REVERSE_SETTLE_M = rules.ENTRY_ARC_REVERSE_SETTLE_M   # 反打收尾后先直着这么远再接助跑
+ENTRY_ARC_ONE_LOOP_RAD = math.radians(rules.ENTRY_ARC_ONE_LOOP_DEG)     # 倒一点以后要在这么多以内（一个圈）
+ENTRY_ARC_TWO_LOOPS_RAD = math.radians(rules.ENTRY_ARC_TWO_LOOPS_DEG)   # 要转这么多以上（两圈）才先倒一点
+ENTRY_ARC_BACK_MAX_M = rules.ENTRY_ARC_BACK_MAX_M
 ENTRY_RUNUP_RANGE = (1.0, 5.0)
 
 
@@ -1196,71 +1199,92 @@ def _body_min_along(x, y, yaw, body, h0, x0, y0):
 
 def arc_entry(first, car, radius, runup=RUN_UP_M, body=None):
     """圆弧进线：(分段, 接入路程米)。radius 是 app 设的转弯半径，runup 圆弧后的直线助跑（app 设的 entry_runup_m）；
-    走法：往线头外伸得不比最少的多 ENTRY_ARC_OUTSIDE_EXTRA_M 的里挑转得最少的（见上）。"""
+    走法：往线头外伸得不比最少的多 ENTRY_ARC_OUTSIDE_EXTRA_M 的里挑转得最少的（见上）；这样要转两圈时先往场内直着倒一点、
+    再这么挑（user_rules.ENTRY_ARC_TWO_LOOPS_DEG）。"""
     body = body or _default_body()
     front, rear, half = body
     _, (x0, y0, h0), pieces = first
     ux, uy = math.cos(h0), math.sin(h0)
     gx, gy = x0 - runup * ux, y0 - runup * uy
     cx0, cy0, cyaw0 = car
-    c0, s0 = math.cos(cyaw0), math.sin(cyaw0)
-    a0 = c0 * ux + s0 * uy
-    b0 = -s0 * ux + c0 * uy
-    start_worst = (cx0 - x0) * ux + (cy0 - y0) * uy + min(front * a0, -rear * a0) - abs(half * b0)
-    ranked = []
     settle = ENTRY_ARC_REVERSE_SETTLE_M
+
+    def along_min(x, y, yaw):
+        # 车身四角在线方向上最靠后（往线头外）的坐标
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        a = c * ux + s_ * uy
+        b = -s_ * ux + c * uy
+        return (x - x0) * ux + (y - y0) * uy + min(front * a, -rear * a) - abs(half * b)
 
     def reverse_end(w):
         # 最后两段是方向相反的弯（泪滴形的圈收尾那一下反打）
         return len(w) >= 2 and abs(w[-1][1]) > 1e-12 and abs(w[-2][1]) > 1e-12 and w[-1][1] * w[-2][1] < 0
-    ways = [w for w in dubins_all(tuple(car), (gx, gy, h0), radius) if not (settle > 0 and reverse_end(w))]
-    if settle > 0:
-        # 反打收尾的不直接开到 G：开到 G 后面 settle 处的走法（各种都算，这里几何不同会多出 S 形的）再直着 settle 到 G，
-        # 车先稳住再进助跑（user_rules.ENTRY_ARC_REVERSE_SETTLE_M）。同样转角的照旧挑短的，所以不需要的不会多走这 settle
-        g2 = (gx - settle * ux, gy - settle * uy, h0)
-        ways += [list(w) + [(settle, 0.0)] for w in dubins_all(tuple(car), g2, radius)]
-    for way in ways:
-        x, y, yaw = cx0, cy0, cyaw0
-        worst = start_worst
-        total = 0.0
-        for length, k in way:
-            total += length
-            if abs(k) < 1e-12:
-                # 直线段航向不变，车身沿线方向的投影随弧长线性变化，最值只出现在起点（已计）或终点
-                c, s_ = math.cos(yaw), math.sin(yaw)
-                x += length * c
-                y += length * s_
-                a = c * ux + s_ * uy
-                b = -s_ * ux + c * uy
-                v = (x - x0) * ux + (y - y0) * uy + min(front * a, -rear * a) - abs(half * b)
-                if v < worst:
-                    worst = v
-            else:
-                n = max(1, int(math.ceil(length / ENTRY_ARC_STEP_M)))
-                dk = k * (length / n)
-                c, s_ = math.cos(yaw), math.sin(yaw)
-                for _ in range(n):
-                    yaw += dk
-                    c2, s2 = math.cos(yaw), math.sin(yaw)
-                    x += (s2 - s_) / k
-                    y -= (c2 - c) / k
-                    c, s_ = c2, s2
-                    a = c * ux + s_ * uy
-                    b = -s_ * ux + c * uy
-                    v = (x - x0) * ux + (y - y0) * uy + min(front * a, -rear * a) - abs(half * b)
-                    if v < worst:
-                        worst = v
-        ranked.append((worst, total, way))
-    if not ranked:
-        raise ValueError('无法规划接入路线')
-    # 接入不超过 MAX_ENTRY_M 的走法里挑（往场内绕的可能很长，大半径线尾掉头往回要 30 m 以上）；都超了才不管长度
-    ranked = [r for r in ranked if r[1] + runup <= MAX_ENTRY_M] or ranked
-    best = max(w for w, _, _ in ranked)
-    near = [r for r in ranked if r[0] >= best - ENTRY_ARC_OUTSIDE_EXTRA_M - 1e-9]
-    turn = lambda r: sum(abs(length * k) for length, k in r[2])  # noqa: E731
-    least = min(turn(r) for r in near)
-    _, moved, way = min((r for r in near if turn(r) <= least + ENTRY_ARC_TURN_TIE_RAD + 1e-9), key=lambda r: r[1])
+
+    def turn(way):
+        return sum(abs(length * k) for length, k in way)
+
+    def choose(start, start_worst, floor=None):
+        """从 start 出发的走法里挑一个：(车身往线头外最远, 接入路程, 走法)；floor 给了时伸出线头外不许比它更远（没有就 None）。"""
+        ways = [w for w in dubins_all(start, (gx, gy, h0), radius) if not (settle > 0 and reverse_end(w))]
+        if settle > 0:
+            # 反打收尾的不直接开到 G：开到 G 后面 settle 处的走法再直着 settle 到 G（user_rules.ENTRY_ARC_REVERSE_SETTLE_M）
+            g2 = (gx - settle * ux, gy - settle * uy, h0)
+            ways += [list(w) + [(settle, 0.0)] for w in dubins_all(start, g2, radius)]
+        ranked = []
+        for way in ways:
+            x, y, yaw = start
+            worst = start_worst
+            total = 0.0
+            for length, k in way:
+                total += length
+                if abs(k) < 1e-12:
+                    # 直线段航向不变，车身沿线方向的投影随弧长线性变化，最值只出现在起点（已计）或终点
+                    x += length * math.cos(yaw)
+                    y += length * math.sin(yaw)
+                    worst = min(worst, along_min(x, y, yaw))
+                else:
+                    n = max(1, int(math.ceil(length / ENTRY_ARC_STEP_M)))
+                    dk = k * (length / n)
+                    c, s_ = math.cos(yaw), math.sin(yaw)
+                    for _ in range(n):
+                        yaw += dk
+                        c2, s2 = math.cos(yaw), math.sin(yaw)
+                        x += (s2 - s_) / k
+                        y -= (c2 - c) / k
+                        c, s_ = c2, s2
+                        worst = min(worst, along_min(x, y, yaw))
+            ranked.append((worst, total, way))
+        if not ranked:
+            raise ValueError('无法规划接入路线')
+        # 接入不超过 MAX_ENTRY_M 的走法里挑（往场内绕的可能很长，大半径线尾掉头往回要 30 m 以上）；都超了才不管长度
+        ranked = [r for r in ranked if r[1] + runup <= MAX_ENTRY_M] or ranked
+        best = max(w for w, _, _ in ranked)
+        near = [r for r in ranked if r[0] >= best - ENTRY_ARC_OUTSIDE_EXTRA_M - 1e-9
+                and (floor is None or r[0] >= floor - 1e-9)]
+        if not near:
+            return None
+        choose.best = best
+        least = min(turn(r[2]) for r in near)
+        return min((r for r in near if turn(r[2]) <= least + ENTRY_ARC_TURN_TIE_RAD + 1e-9), key=lambda r: r[1])
+
     out = _PivotSections(tuple(car))
+    _, moved, way = choose(tuple(car), along_min(cx0, cy0, cyaw0))
+    floor = choose.best - ENTRY_ARC_OUTSIDE_EXTRA_M      # 倒一点以后也照这个：不比原地不倒最少的多伸 ENTRY_ARC_OUTSIDE_EXTRA_M
+    if turn(way) > ENTRY_ARC_TWO_LOOPS_RAD + 1e-9:
+        # 一个圈接不上、要转两圈（车头朝外贴着线头、助跑起点离车太近）：先往场内直着倒一点（车头不转）再挑，
+        # 每次 5 cm、最多 ENTRY_ARC_BACK_MAX_M，倒到刚好一个圈（ENTRY_ARC_ONE_LOOP_DEG）接得上；倒满了还接不上就照原来的
+        back = None
+        for i in range(1, int(round(ENTRY_ARC_BACK_MAX_M / .05)) + 1):
+            a = .05 * i
+            st = (cx0 - a * math.cos(cyaw0), cy0 - a * math.sin(cyaw0), cyaw0)
+            alt = choose(st, min(along_min(cx0, cy0, cyaw0), along_min(*st)), floor)
+            if alt is not None and turn(alt[2]) <= ENTRY_ARC_ONE_LOOP_RAD + 1e-9:
+                back = (a, alt)
+                break
+        if back is not None:
+            a, (_, moved, way) = back
+            out.add(-1, a, 0.0)
+            moved += a
     for length, k in way:
         out.add(1, length, k)
     out.pose = (gx, gy, h0)     # Dubins 终点已验算到 1e-6 以内；接着助跑，同一段不停车
