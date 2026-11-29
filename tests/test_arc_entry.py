@@ -132,7 +132,11 @@ class ArcEntry(unittest.TestCase):
                     kw = {} if runup is None else dict(entry_runup_m=runup)
                     secs, _, how = self.go(car, turn_radius=1.25, entry_space_m=.5, **kw)
                     self.assertEqual(how, 'arc')
-                    self.assertEqual(len(secs), 1)
+                    # 一段往前；要转两圈的先往场内直着倒一点（11-29，最多 ENTRY_ARC_BACK_MAX_M）
+                    self.assertIn([s.direction for s in secs], ([1], [-1, 1]))
+                    if len(secs) == 2:
+                        self.assertLessEqual(secs[0].path.length, rp.ENTRY_ARC_BACK_MAX_M + 1e-9)
+                        self.assertLessEqual(entry_turn_rad(secs[-1]), rp.ENTRY_ARC_ONE_LOOP_RAD + 1e-6)
                     # 助跑就是 app 设的，不加长（11-29：泪滴形的圈反打收尾时不再多直 ENTRY_ARC_REVERSE_SETTLE_M，用户「最多2m」）
                     self.assertAlmostEqual(runup_straight(secs[-1]), runup or rp.RUN_UP_M, places=6)
 
