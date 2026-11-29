@@ -7,6 +7,12 @@ from path_tracker import SectionTracker, DIFF_REVERSE_MPS
 import route_plan as rp
 
 
+def back_speed(cruise):
+    """普通路线不画线的倒车段速度：差速车倒车速度 DIFF_REVERSE_MPS（11-29 用户「倒车都改成1m」），不跟画线速度；
+    SectionTracker 再按 reverse_mps 封顶。"""
+    return max(cruise, DIFF_REVERSE_MPS)
+
+
 def entry_speed(cruise):
     """普通路线接入（不喷）的速度：同场地转场 DEFAULT_TRANSIT_SPEED（2026-10-07 用户：「离点很远也要提速到 1.5」）；
     离正式路线 3 m 内由 SectionTracker 按画线速度收（PathConfig.approach_zone_m）。"""
@@ -14,14 +20,15 @@ def entry_speed(cruise):
 
 
 def label_sections(sections, entry_m, cruise):
-    """为普通路线保留接入边界；前进的接入段按 entry_speed，倒车段由 SectionTracker 按倒车速度封顶。"""
+    """为普通路线保留接入边界；前进的接入段按 entry_speed，倒车段按 back_speed（SectionTracker 再按倒车速度封顶）。"""
     remaining=entry_m
     for sec in sections:
         mark=min(sec.path.length,max(0.,remaining))
         remaining-=sec.path.length
         if getattr(sec,'field_role',None) is not None:
             if getattr(sec,'cruise_mps',None) is None:
-                sec.cruise_mps=entry_speed(cruise) if sec.field_role=='transit' and sec.direction>0 else cruise
+                sec.cruise_mps=(entry_speed(cruise) if sec.field_role=='transit' and sec.direction>0
+                                else back_speed(cruise) if sec.field_role=='transit' else cruise)
             # 规划已按 paint_spans 标好的喷线段（route_plan._planned_sections）：线头前那截接入照样按接入速度。原来这里直接跳过，
             # 普通路线开始作业的接入一直按画线速度走（11-28 实车接入直线最快 0.50 m/s，19 m 走 42 s；用户「离起点比较远，
             # 应该提速到 1.5 赶路」——10-07 就定过，没生效）。离正式路线 approach_zone_m 内照旧由 SectionTracker 按画线速度收
@@ -32,7 +39,8 @@ def label_sections(sections, entry_m, cruise):
         sec.field_role='transit' if mark>=sec.path.length-1e-8 else 'paint'
         sec.paint_from_m=mark
         if getattr(sec,'cruise_mps',None) is None:
-            sec.cruise_mps=entry_speed(cruise) if sec.field_role=='transit' and sec.direction>0 else cruise
+            sec.cruise_mps=(entry_speed(cruise) if sec.field_role=='transit' and sec.direction>0
+                            else back_speed(cruise) if sec.field_role=='transit' else cruise)
         if sec.field_role=='paint' and mark>0 and sec.direction>0:
             sec.entry_speed_mps=entry_speed(cruise)
 
