@@ -501,7 +501,7 @@ def differential_config(config=PathConfig()):
     # 积分 0.4、外环低通 1.0 s：真喷头 p95 0.8 m/s 0.76–0.80 → 0.42–0.48 cm（原控制 0.44–0.58），车身小摆与现双环相同
     # （最差模型 +6%）；测向偏 2° 时 4.2 → 1.2 cm。外环低通再短、比例再大，小摆就回来了
     ab = CascadeConfig()
-    return replace(config, delay_s=0.30, steer_gain=1.0, ki_per_m2=2.0, lat_accel_mps2=0.20, arc_speed_mps=PAINT_ARC_SPEED_MPS, start_creep_mps=0.1, start_hold_m=rules.START_HOLD_M, launch_settle_max_m=rules.LAUNCH_SETTLE_MAX_M,
+    return replace(config, delay_s=0.30, ff_preview_s=rules.FF_PREVIEW_S, steer_gain=1.0, ki_per_m2=2.0, lat_accel_mps2=0.20, arc_speed_mps=PAINT_ARC_SPEED_MPS, start_creep_mps=0.1, start_hold_m=rules.START_HOLD_M, launch_settle_max_m=rules.LAUNCH_SETTLE_MAX_M,
                    reverse_creep_m=0.5, reverse_creep_mps=0.15, reverse_section_creep_m=0.15, stop_delay_s=None,
                    ff_shape_ratio=0.27, ff_shape_gap_s=0.48, ff_shape_kappa_max=1.2,
                    # 2026-10-06：已验证常速顺时针完整圆的入圆收益；低速与其他圆/圆弧沿用原前馈。
@@ -2403,7 +2403,8 @@ class PathTracker:
         piece=tracker.path._piece(max(0.,s))
         arc=tracker.cfg.arc_speed_mps
         if arc is not None and tracker._work_arc_piece(piece):return arc
-        turn=min(TURN_SPEED_MPS,arc if arc is not None else math.inf)
+        # 不喷的弯按 TURN_SPEED_MPS（11-28 晚 0.55），不再和画弧定速 arc_speed_mps 取小：喷的圆弧上面已经按 arc 返回
+        turn=TURN_SPEED_MPS
         # 转场弯：内侧轮不低于 WHEEL_MIN_MPS（10-08 用户），不超过横向加速度（motion_speeds.transit_bend_speed）
         turn=transit_bend_speed(piece.kappa,tracker.geo.track_m,tracker.cfg.lat_accel_mps2,turn)
         return turn
@@ -2667,7 +2668,14 @@ class PathTracker:
                 # 助跑平滑提到 0.5；跨过线头不触发提速，正式线上稳定走过 1 m 后才升到设定值。
                 runup_to=0.
                 if self._same_straight_run(self.path._piece(max(0.,s_now)),paint_piece):
-                    v=min(v,exit_speed,self.entry_stabilize_mps if self.entry_stabilize_mps is not None else exit_speed)
+                    cap=min(exit_speed,self.entry_stabilize_mps if self.entry_stabilize_mps is not None else exit_speed)
+                    if self.entry_speed_mps is not None:
+                        # 11-28 晚：车在线头后面、车头朝着线开始作业，接入和助跑是同一条直线，原来整条都按助跑压在 0.5，
+                        # 离线头 25 m 也 0.5 走完（不提 1.5 赶路）。接入速度生效时只在离线头 approach_zone_m（不短于助跑）
+                        # 以内压到助跑速度，外面按弯前那种舒适减速（turn_decel_mps2，0.25 m/s²）收下来，线头前照旧。
+                        zone=max(cfg.approach_zone_m,self.runup_distance_m)
+                        cap=math.sqrt(cap*cap+2*cfg.turn_decel_mps2*max(0.,runup_mark-zone-s))
+                    v=min(v,cap)
             elif cfg.arc_speed_mps is not None:
                 runup_to, exit_speed = paint_piece.s0, cfg.arc_speed_mps
             if s_now < runup_to and not constant_arc:

@@ -160,7 +160,8 @@ class PaintSpeedInvariant(unittest.TestCase):
    if index in (0,2):
     first=[r['v'] for r in rows if r['index']==index and r['paint'] and r['s']<tr.sections[index].paint_from_m+1.]
     self.assertTrue(first);self.assertTrue(all(abs(v-.5)<1e-6 for v in first))
-    self.assertGreaterEqual(min(values),TURN_SPEED_MPS-1e-6)
+    # 线上最低就是开喷头 1 m 的 0.5（原来借 TURN_SPEED_MPS 0.45 当下限；11-28 晚转场弯提到 0.55 后比它高）
+    self.assertGreaterEqual(min(values),min(TURN_SPEED_MPS,.5)-1e-6)
     self.assertLessEqual(max(values),expected+1e-6)
    else:self.assertAlmostEqual(min(values),expected,delta=1e-6)
    if index==1:self.assertAlmostEqual(max(values),expected,delta=1e-6)

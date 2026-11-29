@@ -51,9 +51,10 @@ class StraightStitch(unittest.TestCase):
   for bridge,k in ((.1,-1.),(.009,-1.),(.009,-1.7)):
    tr=tracker(bridge,k)
    self.assertFalse(tr._straight_stitch(tr.path.pieces,1))
-   tr._v_prev=.5
-   self.assertLessEqual(tr._curve_speed(2.1596,.5),transit_bend_speed(k,GEO.track_m,tr.cfg.lat_accel_mps2)+1e-9)
-   self.assertLess(tr._curve_speed(2.1596,.5),.5)
+   # 从 0.8 入弯（11-28 晚转场弯 0.55 已比 0.5 高，0.5 入弯不用降）：真转弯照样有弯道限速
+   tr._v_prev=.8
+   self.assertLessEqual(tr._curve_speed(2.1596,.8),transit_bend_speed(k,GEO.track_m,tr.cfg.lat_accel_mps2)+1e-9)
+   self.assertLess(tr._curve_speed(2.1596,.8),.8)
   tr=tracker();tr.paint_from_m=0.;tr.paint_spans=[(0.,11.)]
   self.assertFalse(tr._straight_stitch(tr.path.pieces,1))
 

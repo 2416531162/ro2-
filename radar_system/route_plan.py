@@ -1169,13 +1169,15 @@ def pivot_entry(first, car, nozzle_x=0.0):
 # （起步扭头来自原地转后单边轮换向，圆弧两轮同向就没有）。半径就用 app 设的转弯半径（路线的 turn_radius，2026-11-27 用户
 # 「进线直径按照app设置的来」）；R1 实车只转出 79%，app 设 1 m 时进线也照它。直线助跑用路线的 entry_runup_m（app 可调，
 # 默认 RUN_UP_M 2 m，11-28 用户「保持助跑2m」「这个助跑要在app可调」）。
-# 掉头尽量在场内一侧转（11-28 用户「圆弧在内场转，外场极限转完刚好接上2m助跑」）：同一半径的几种 Dubins 走法里挑车身往
-# 线头外（线方向的反方向）伸得最少的，差不到 ENTRY_ARC_OUTSIDE_TIE_M 的挑短的。车头朝外掉头回来时，掉头的圆一半在 G 的场内
-# 一侧、一半在外侧，转完正好在 G 接上助跑——车身最远到 G 外一个半径再加车身（物理下限：G 处车头要朝里，之前车头朝外，
-# 中间车头横着的那一下离 G 至少一个半径）。后方空地（entry_space_m）不再影响走法（原来用它挑半径、挪接上线的位置，
-# 11-27 用户「车子又看不见，选择了圆弧，就直接走呀」），只照存、照回传。
+# 挑走法（11-28 晚用户「转一圈后刚好接上起点助跑，而不是转过来还要去调整」，user_rules.ENTRY_ARC_*）：同一半径的几种 Dubins
+# 走法里先找车身往线头外（线方向的反方向）伸得最少的，比它多伸不超过 ENTRY_ARC_OUTSIDE_EXTRA_M 的里挑总转角最少的，转角差不到
+# ENTRY_ARC_TURN_TIE_DEG 的挑短的。原来（11-28 白天「圆弧在内场转，外场极限转完刚好接上2m助跑」）只挑伸得最少的：车停在线头、
+# 车头朝外时选了转 540°（一圈半）的走法，车转过来还要再调整一圈；一个泪滴形的圈只转 377°，伸出线头外多约 1 m。
+# 后方空地（entry_space_m）不影响走法（11-27 用户「车子又看不见，选择了圆弧，就直接走呀」），只照存、照回传。
 ENTRY_ARC_STEP_M = 0.05
-ENTRY_ARC_OUTSIDE_TIE_M = 0.1
+ENTRY_ARC_OUTSIDE_EXTRA_M = rules.ENTRY_ARC_OUTSIDE_EXTRA_M
+ENTRY_ARC_TURN_TIE_RAD = math.radians(rules.ENTRY_ARC_TURN_TIE_DEG)
+ENTRY_ARC_REVERSE_SETTLE_M = rules.ENTRY_ARC_REVERSE_SETTLE_M   # 反打收尾后先直着这么远再接助跑
 ENTRY_RUNUP_RANGE = (1.0, 5.0)
 
 
@@ -1197,7 +1199,7 @@ def _body_min_along(x, y, yaw, body, h0, x0, y0):
 
 def arc_entry(first, car, radius, runup=RUN_UP_M, body=None):
     """圆弧进线：(分段, 接入路程米)。radius 是 app 设的转弯半径，runup 圆弧后的直线助跑（app 设的 entry_runup_m）；
-    走法挑往线头外伸得最少的（见上）。"""
+    走法：往线头外伸得不比最少的多 ENTRY_ARC_OUTSIDE_EXTRA_M 的里挑转得最少的（见上）。"""
     body = body or _default_body()
     front, rear, half = body
     _, (x0, y0, h0), pieces = first
@@ -1209,7 +1211,18 @@ def arc_entry(first, car, radius, runup=RUN_UP_M, body=None):
     b0 = -s0 * ux + c0 * uy
     start_worst = (cx0 - x0) * ux + (cy0 - y0) * uy + min(front * a0, -rear * a0) - abs(half * b0)
     ranked = []
-    for way in dubins_all(tuple(car), (gx, gy, h0), radius):
+    settle = ENTRY_ARC_REVERSE_SETTLE_M
+
+    def reverse_end(w):
+        # 最后两段是方向相反的弯（泪滴形的圈收尾那一下反打）
+        return len(w) >= 2 and abs(w[-1][1]) > 1e-12 and abs(w[-2][1]) > 1e-12 and w[-1][1] * w[-2][1] < 0
+    ways = [w for w in dubins_all(tuple(car), (gx, gy, h0), radius) if not (settle > 0 and reverse_end(w))]
+    if settle > 0:
+        # 反打收尾的不直接开到 G：开到 G 后面 settle 处的走法（各种都算，这里几何不同会多出 S 形的）再直着 settle 到 G，
+        # 车先稳住再进助跑（user_rules.ENTRY_ARC_REVERSE_SETTLE_M）。同样转角的照旧挑短的，所以不需要的不会多走这 settle
+        g2 = (gx - settle * ux, gy - settle * uy, h0)
+        ways += [list(w) + [(settle, 0.0)] for w in dubins_all(tuple(car), g2, radius)]
+    for way in ways:
         x, y, yaw = cx0, cy0, cyaw0
         worst = start_worst
         total = 0.0
@@ -1246,7 +1259,10 @@ def arc_entry(first, car, radius, runup=RUN_UP_M, body=None):
     # 接入不超过 MAX_ENTRY_M 的走法里挑（往场内绕的可能很长，大半径线尾掉头往回要 30 m 以上）；都超了才不管长度
     ranked = [r for r in ranked if r[1] + runup <= MAX_ENTRY_M] or ranked
     best = max(w for w, _, _ in ranked)
-    _, moved, way = min((r for r in ranked if r[0] >= best - ENTRY_ARC_OUTSIDE_TIE_M), key=lambda r: r[1])
+    near = [r for r in ranked if r[0] >= best - ENTRY_ARC_OUTSIDE_EXTRA_M - 1e-9]
+    turn = lambda r: sum(abs(length * k) for length, k in r[2])  # noqa: E731
+    least = min(turn(r) for r in near)
+    _, moved, way = min((r for r in near if turn(r) <= least + ENTRY_ARC_TURN_TIE_RAD + 1e-9), key=lambda r: r[1])
     out = _PivotSections(tuple(car))
     for length, k in way:
         out.add(1, length, k)
