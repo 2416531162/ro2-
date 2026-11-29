@@ -337,6 +337,8 @@ class ImuFirstConfig:
     track_lag_max_deg: float = rules.TRACK_LAG_MAX_DEG
     track_lag_lead: float = rules.TRACK_LAG_LEAD
     track_lag_lead_max_deg: float = rules.TRACK_LAG_LEAD_MAX_DEG
+    # 直线推算（拟合的 IMU 推算、位置跟随）也按滞后角平移（user_rules.TRACK_LAG_IN_FIT，11-29 起 False：只有超前用滞后角）
+    track_lag_in_fit: bool = rules.TRACK_LAG_IN_FIT
     crab_enabled: bool = True
     crab_prior: float = rules.CRAB_PRIOR
     crab_prior_sigma: float = 0.10
@@ -429,6 +431,8 @@ class ImuFirstConfig:
             raise ValueError('track_lag_lead 必须是有限非负数')
         if type(self.grass_enabled) is not bool:
             raise ValueError('grass_enabled 必须是 True 或 False')
+        if type(self.track_lag_in_fit) is not bool:
+            raise ValueError('track_lag_in_fit 必须是 True 或 False')
         if type(self.raw_lateral) is not bool:
             raise ValueError('raw_lateral 必须是 True 或 False')
         if type(self.poor_sky_enabled) is not bool:
@@ -512,7 +516,8 @@ class ImuFirstGuide:
         self.target_rate = 0.0       # 平滑目标的连续角速度，rad/s
         self._fit = None             # rtk_fit：(起点横偏, IMU 推算横移, [c, b, r, k], P, 当前这一格 [Σ路程, Σ残差, 个数, 起点, Σ∫横滚])
         self.track_lag_in = 0.0      # 跟踪器每拍给：模型走向 − IMU 车头，rad（ImuFirstConfig.track_lag_*）
-        self.track_lag = 0.0         # 此刻推算、超前用的滞后角，rad（关掉时 0）
+        self.track_lag = 0.0         # 此刻超前用的滞后角，rad（关掉时 0）
+        self._dr_lag = 0.0           # 此刻直线推算平移用的滞后角，rad（track_lag_in_fit 关时 0）
         self.rtk_verified = False    # 这拍 RTK 经载波相位核对过没跳（调用方给）：偏得多就快追只在这时开
         self.crab = 0.0              # 此刻补的侧滑角（k × 横滚），rad；目标车头再减它（见 ImuFirstConfig.crab_*）
         self.roll = None             # 此刻用的横滚（低通、扣掉水平零点），rad；没有为空
@@ -777,10 +782,12 @@ class ImuFirstGuide:
         f = self._fit
         f['imu'] += distance * math.sin(0.5 * (h + hp)) + nx * (math.sin(h) - math.sin(hp)) + ny * (math.cos(h) - math.cos(hp))
         self.track_lag = self.track_lag_in if cfg.track_lag_m > 0.0 else 0.0
-        if self.track_lag:
+        # 直线推算按不按滞后角平移（track_lag_in_fit，11-29 起不按：助跑里的模型滞后角会被拟合学进角度，开喷后又改回来成开头 S）
+        self._dr_lag = self.track_lag if cfg.track_lag_in_fit else 0.0
+        if self._dr_lag:
             # 走向滞后：车走的方向 = 车头 + 滞后角（只平移，不进喷头杠杆项）
             m = 0.5 * (h + hp)
-            f['imu'] += distance * (math.sin(m + self.track_lag) - math.sin(m))
+            f['imu'] += distance * (math.sin(m + self._dr_lag) - math.sin(m))
         self._rel = rel
         self._travel += abs(distance)
         f['phi_total'] += phi * abs(distance)
@@ -870,7 +877,7 @@ class ImuFirstGuide:
             self._position_sign = 0
             self._position_confirmed_m = 0.0
         self._position_correction = 0.0
-        heading = self.beta + self.crab + self.track_lag
+        heading = self.beta + self.crab + self._dr_lag
         if self._position_e is None:
             if self._position_confirmed_m >= self._confirm_m(self._position_start_u, cfg.position_follow_confirm_m):
                 self._position_e = self.fit_e
