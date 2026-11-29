@@ -256,6 +256,10 @@ class LineMission:
         self._track_lag_path = os.path.join(os.path.dirname(state_path), 'track_lag.json') if state_path else None
         self._track_lag_used = rules.TRACK_LAG_MAX_DEG
         self._track_lag_saved = self._load_track_lag()
+        # 水泵提前开、推迟关（秒，user_rules.PUMP_*；app 改，存 pump_timing.json，马上生效）
+        self._pump_timing_path = os.path.join(os.path.dirname(state_path), 'pump_timing.json') if state_path else None
+        self.pump_lead_s, self.pump_lag_s = self._load_pump_timing()
+        self.pump_on = False
         self.task = 'line'              # 当前（或最近一次）任务：route；还没跑过报 'line'（遥测原样，App 只认 'route'）
         self.route = None               # route_plan.RouteSpec，路点存经纬度
         self.route_rev = 0
@@ -498,6 +502,48 @@ class LineMission:
             pass
         return rules.TRACK_LAG_MAX_DEG
 
+    def _load_pump_timing(self):
+        """存着的水泵提前开、推迟关秒数；没存、读不了、超出 0–PUMP_TIMING_MAX_S 的那项用 user_rules 的出厂值。"""
+        out = [rules.PUMP_LEAD_S, rules.PUMP_LAG_S]
+        try:
+            with open(self._pump_timing_path, encoding='utf-8') as fh:
+                data = json.load(fh)
+            for i, key in enumerate(('lead_s', 'lag_s')):
+                value = float(data[key])
+                if math.isfinite(value) and 0.0 <= value <= rules.PUMP_TIMING_MAX_S:
+                    out[i] = value
+        except (TypeError, OSError, ValueError, KeyError, AttributeError):
+            pass
+        return tuple(out)
+
+    def _set_pump_timing(self, cmd):
+        """app 改水泵提前开、推迟关（route_pump_timing，lead_s / lag_s 秒）：存盘，马上生效（作业中也是）。"""
+        values = []
+        for key, name in (('lead_s', '提前开'), ('lag_s', '推迟关')):
+            try:
+                value = float(cmd.get(key))
+            except (TypeError, ValueError):
+                return False, name + '秒数必须是数字'
+            if not (math.isfinite(value) and -1e-9 <= value <= rules.PUMP_TIMING_MAX_S + 1e-9):
+                return False, '%s要在 0–%.0f 秒之间' % (name, rules.PUMP_TIMING_MAX_S)
+            values.append(round(min(max(value, 0.0), rules.PUMP_TIMING_MAX_S), 2))
+        lead, lag = values
+        if self._pump_timing_path:
+            try:
+                os.makedirs(os.path.dirname(self._pump_timing_path) or '.', exist_ok=True)
+                tmp = self._pump_timing_path + '.tmp'
+                with open(tmp, 'w', encoding='utf-8') as fh:
+                    json.dump(dict(lead_s=lead, lag_s=lag, saved=time.strftime('%Y-%m-%d %H:%M:%S')), fh)
+                os.replace(tmp, self._pump_timing_path)
+            except OSError as exc:
+                return False, '水泵开关时机存不下：%s' % exc
+        self.pump_lead_s, self.pump_lag_s = lead, lag
+        return True, '水泵提前 %.1f s 开、推迟 %.1f s 关，已生效' % (lead, lag)
+
+    def _pump_timing_status(self):
+        return dict(lead_s=self.pump_lead_s, lag_s=self.pump_lag_s, max_s=rules.PUMP_TIMING_MAX_S,
+                    step_s=rules.PUMP_TIMING_STEP_S)
+
     def _job_idle(self):
         return self.phase == 'IDLE' and not getattr(self.operations, 'held', False)
 
@@ -586,6 +632,8 @@ class LineMission:
             return self._start_imu_hold_test(cmd, now)
         if kind == 'route_track_lag':
             return self._set_track_lag(cmd)
+        if kind == 'route_pump_timing':
+            return self._set_pump_timing(cmd)
         if kind == 'route_orient':
             return self._begin_orient(None, now)
         if kind in ('route_start', 'route_start_current') and self._needs_orient(cmd, now):
@@ -1224,13 +1272,18 @@ class LineMission:
             painting = bool(paint and paint['painting'])
         except Exception:
             paint = painting = None
+        # 水泵开不开（/line/trace paint.pump）：喷线资格提前开、推迟关（user_rules.PUMP_*）；出错这拍按喷线资格
+        try:
+            self.pump_on = paint is not None and self.operations.pump_output(now, paint, self.pump_lead_s, self.pump_lag_s)
+        except Exception:
+            self.pump_on = bool(painting)
         if paint and paint.get('paint_blocked') == 'paint_start_off_line' and paint.get('nozzle_deviation_m') is not None:
             # 起喷门槛没过：第一个线头退回去重新助跑；否则如实告诉操作员为什么没喷（过了以后 _tick 改回「行驶中」）
             if not self._redo_runup(now, paint):
                 self.message = PAINT_START_OFF_NOTICE % (paint['nozzle_deviation_m'] * 100)
         if painting is not None:
             try:
-                self.operations.mark_paint(painting)
+                self.operations.mark_paint(painting, self.pump_on)
             except Exception:
                 pass
             # 融合按它决定控制输出航向能不能直接对齐双天线（gnss_fusion.OUTPUT_SNAP_BASELINE_M）；出错这拍不改
@@ -1492,7 +1545,7 @@ class LineMission:
         return _json_safe(dict(phase=self.phase, message=self.message, cruise=self.cruise, pose=pose,
                                antenna_mode=self.antenna_mode, orient=orient, gnss_latency=self._latency.status(),
                                tracker=self.tracker.status(), task=self.task, rtk_integrity=self._integrity,
-                               track_lag=self._track_lag_status(),
+                               track_lag=self._track_lag_status(), pump_timing=self._pump_timing_status(),
                                origin=self._origin(), antenna=self._antenna_status(), route=self._route_status(),
                                route_limits=dict(min_radius=round(self.min_route_radius, 3),
                                                  max_points=route_plan.MAX_POINTS, max_laps=route_plan.MAX_LAPS,

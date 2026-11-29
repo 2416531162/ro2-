@@ -18,6 +18,7 @@ import route_plan as rp
 import paint_quality
 import circle_spray_repair
 import paint_gaps
+import user_rules as rules
 from path_tracker import Path, Section, SectionTracker
 from motion_speeds import DEFAULT_PAINT_SPEED, MAX_SECTION_SPEED
 from robot_core.config import CONTROL_DT
@@ -699,8 +700,57 @@ class RouteOperations:
                     self._paint_started_key=key
         return current
 
-    def mark_paint(self, painting):
-        """每拍控制后调一次，painting 与这一拍 /line/trace 发给水泵的喷线资格同值；开/关变化的那一拍记下实际喷头位置。
+    def pump_output(self, now, paint, lead_s, lag_s):
+        """这一拍水泵开不开（/line/trace paint.pump，真实模式的水泵按它；user_rules.PUMP_*，2026-11-29）：
+        按图纸喷线资格 paint['painting']，提前 lead_s 秒开、推迟 lag_s 秒关。喷线资格本身不改。"""
+        t = self.m.tracker
+        key = (self.record or {}).get('id'), id(t), getattr(t, 'index', None)
+        if paint.get('painting'):
+            self._pump_lag = (key, now)
+            return True
+        lag, self._pump_lag = getattr(self, '_pump_lag', None), None
+        # 推迟关：这一截正常喷完（not_painting，不是保护停喷）后同一段、车还在往前开，开到喷完后 lag_s 秒
+        if (lag_s > 0 and lag is not None and lag[0] == key and now - lag[1] <= lag_s + 1e-9
+                and paint.get('paint_blocked') == 'not_painting' and self._pump_may_run()):
+            self._pump_lag = lag
+            return True
+        return lead_s > 0 and paint.get('paint_blocked') == 'not_painting' and self._pump_lead(lead_s)
+
+    def _pump_may_run(self):
+        """作业在跑、这一段往前开、车速不低于 PUMP_MIN_SPEED_MPS：提前开、推迟关才可以开泵。"""
+        t = self.m.tracker
+        if not self.record or self.record.get('state') != 'RUNNING' or self.m.phase != 'RUNNING':
+            return False
+        if not isinstance(t, SectionTracker) or t.st.state not in ('RUNNING', 'DONE') or t.sections[t.index].direction <= 0:
+            return False
+        v = getattr(self.m.pose, 'speed', None)
+        return isinstance(v, (int, float)) and math.isfinite(v) and v >= rules.PUMP_MIN_SPEED_MPS
+
+    def _pump_lead(self, lead_s):
+        """提前开：车在这一段的喷线起点前（助跑上），按此刻车速不到 lead_s 秒就到；定位、喷头配置照喷线资格那一套查，
+        喷头离这条线延长线的横偏不到起喷门槛。"""
+        t = self.m.tracker
+        if not self._pump_may_run() or t.st.state != 'RUNNING' or t.switching:
+            return False
+        sec, tr = t.sections[t.index], t.trackers[t.index]
+        if getattr(sec, 'field_role', None) != 'paint':
+            return False
+        _, start, end = self._paint_window()
+        s, pose = tr.st.s, self.m.pose
+        if not (s < start < end) or (start - s) / pose.speed > lead_s + 1e-9:
+            return False
+        if not paint_quality.status(self.m, self.record, True, sec, tr)['painting']:
+            return False
+        f, l = paint_quality.nozzle(self.m, self.record)
+        x, y, h = sec.car_pose(start)
+        qx, qy = rp.nozzle_at(x, y, h, f, l)
+        px, py = rp.nozzle_at(pose.x, pose.y, pose.yaw, f, l)
+        lateral = abs(-math.sin(h) * (px - qx) + math.cos(h) * (py - qy))
+        return lateral < paint_quality.PAINT_START_MAX_OFFSET_M
+
+    def mark_paint(self, painting, pump=None):
+        """每拍控制后调一次，painting 与这一拍 /line/trace 的喷线资格同值，pump 是这一拍水泵开不开（提前开、推迟关，
+        不给按 painting）；开/关变化的那一拍记下实际喷头位置（按水泵：地图上画的是实际喷的）。起喷锁存照喷线资格。
 
         2026-10-07：App 地图的喷涂线原来从第一次收到 painting=true 的状态（/line/status 5 Hz + 网络）画起，线头白一截、
         线尾早断一截；改成按这些点起止。暂停、结束、中止那一拍 painting 为 False，照样记「关」。"""
@@ -712,6 +762,7 @@ class RouteOperations:
         if painting and isinstance(self.m.tracker,SectionTracker):
             guard=getattr(self.m.tracker.trackers[self.m.tracker.index],'paint_start_guard',None)
             if guard is not None:guard.started=True
+        painting = painting if pump is None else bool(pump) and job is not None
         if painting == self._paint_mark_on:
             return
         self._paint_mark_on = painting

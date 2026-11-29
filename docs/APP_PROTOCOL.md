@@ -294,6 +294,28 @@ App 在地图状态栏显示 `deg` 和 `max_deg`（`saved_max_deg` 不同时提�
 改的先存着，这次作业结束后换上。WebSocket ack 只表示转发，结果看 `line.last_result`（「已生效」/「这次作业结束后生效」），
 数值从 `line.track_lag` 确认。共享样例 `tel_route_sample.json`（`deg` 0.31、`max_deg` 0.5、`saved_max_deg` 0.7）。
 
+## 水泵提前开、推迟关（2026-11-29）
+
+作业中真实模式的水泵原来照图纸喷线区间开关（`/line/trace` 的 `paint.painting`）。现在车端另算 `paint.pump`（水泵开不开），
+web 端真实水泵按它开关（旧 line_node 没有 `pump` 时按 `painting`）：
+
+- 提前开 `lead_s` 秒：车在这条线的助跑上、按此刻车速离喷线起点不到 `lead_s` 秒就开；定位可信、车在动、喷头离这条线延长线
+  的横偏不到起喷门槛（5 cm）才开。
+- 推迟关 `lag_s` 秒：这一截正常喷完后再开这么久；只在同一段、车还在往前开（≥ 0.05 m/s）时。暂停、急停、卫星断等保护停喷
+  不推迟；转去下一段或车停下就关。直线线尾后只有约 0.4 m 开出段，推迟关实际最多到车开出这段停下。
+- 虚线的空白处同样提前开、推迟关（空白变短）。喷线资格 `painting` 本身（起喷门槛、欠喷检查、补喷）照旧按图纸；
+  `operations.job.paint_marks`（地图喷涂线）改按水泵记开 / 关点。
+
+下行 `tel.line.pump_timing`（旧车端没有为 `null`）：`lead_s`、`lag_s` 正在用的秒数，`max_s` 可设上限（3），`step_s` 步长（0.1）。
+App 改：
+
+```json
+{"type":"route","action":"pump_timing","id":"pt-001","lead_s":0.5,"lag_s":0.3}
+```
+
+两项都必须是 0–3 的有限数字（超出拒绝，不夹），`id` 为 1–32 字符。车端存到 route 状态同一目录的 `pump_timing.json`，
+重启照旧用，马上生效（作业中也是）。结果看 `line.last_result`，数值从 `line.pump_timing` 确认。出厂都是 0（照图纸开关）。
+
 ## 坡度开关与四向原地旋转 IMU 标定
 
 App「车辆状态 → 定位与姿态」提供「开启 / 关闭坡度补偿」和「旋转标定」（标定进行中显示「停止标定」）。

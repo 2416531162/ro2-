@@ -162,7 +162,8 @@ def pump_blocker():
             line=dict(state.get('line',{}));paint=dict(state.get('paint',{}))
         if line.get('task')=='route' and line.get('phase') in ('RUNNING','PAUSING','SELECTING'):
             if time.monotonic()-paint.get('_rx_monotonic',0)>.2:return 'paint_state_stale'
-            if paint.get('painting') is not True:return paint.get('paint_blocked') or 'paint_protected'
+            # 水泵按 paint.pump（喷线资格提前开、推迟关，2026-11-29）；旧 line_node 没有这一项按 painting
+            if paint.get('pump',paint.get('painting')) is not True:return paint.get('paint_blocked') or 'paint_protected'
     return None
 
 
@@ -500,11 +501,12 @@ class WebBridgeNode(Node):
                 with data_lock:
                     state['paint']=paint
                     line=dict(state.get('line',{}))
-                eligible=(paint.get('painting') is True and line.get('task')=='route'
+                pump=paint.get('pump',paint.get('painting'))
+                eligible=(pump is True and line.get('task')=='route'
                           and line.get('phase')=='RUNNING'
                           and time.monotonic()-line.get('_rx_monotonic',0)<=.6)
                 PUMP.automatic(eligible, pump_blocker())
-                if paint.get('painting') is False:PUMP.stop(paint.get('paint_blocked') or 'paint_protected')
+                if pump is False:PUMP.stop(paint.get('paint_blocked') or 'paint_protected')
             elif PUMP.output_mode == 'real':
                 with data_lock:
                     line = dict(state.get('line', {}))
@@ -541,7 +543,7 @@ class WebBridgeNode(Node):
         if cmd['action']=='field_start':
             payload['field_plan']=FIELD_PLANS.get(cmd['preview_token'])
             payload['allow_outside']=cmd.get('allow_outside',False)
-        for key in ('route', 'route_rev', 'job_id', 'preview_token', 'operation', 'element', 'element_id', 'edge_index', 'from_m', 'to_m', 'overlap_m', 'allow_outside', 'nozzle', 'cruise', 'max_deg', 'start_end'):
+        for key in ('route', 'route_rev', 'job_id', 'preview_token', 'operation', 'element', 'element_id', 'edge_index', 'from_m', 'to_m', 'overlap_m', 'allow_outside', 'nozzle', 'cruise', 'max_deg', 'start_end', 'lead_s', 'lag_s'):
             if key in cmd:
                 payload[key] = cmd[key]
         self.pub_line.publish(String(data=json.dumps(payload)))

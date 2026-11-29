@@ -74,6 +74,8 @@ def record(mission, now, mode, vx, wz, select=None):
     out['task']=getattr(mission,'task',None)
     if out['task']=='route' and getattr(mission,'operations',None) is not None:
         out['paint']=mission.operations.paint_status()
+        # 水泵开不开：喷线资格提前开、推迟关（line_mission.pump_on，user_rules.PUMP_*）；web 端真实水泵按它
+        out['paint']['pump']=bool(getattr(mission,'pump_on',out['paint'].get('painting')))
     out['speed_limit_mps'] = _value(getattr(getattr(mission, 'tracker', None), 'speed_limit_mps', None))
     tracker = getattr(mission, 'tracker', None)
     status = getattr(tracker, 'status', None)

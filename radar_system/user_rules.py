@@ -452,3 +452,20 @@ TRACK_LAG_MANUAL_MIN_DEG = 0.1
 TRACK_LAG_MANUAL_MAX_DEG = 1.0
 TRACK_LAG_LEAD = 1.0
 TRACK_LAG_LEAD_MAX_DEG = 2.0
+
+
+# 水泵提前开、推迟关（2026-11-29 用户「app 加一个，就是自动，水泵延时开启和关闭，秒数按钮，比如支持提前几秒开，和晚几秒关」）：
+# 作业中真实模式的水泵原来照图纸喷线区间开关（route_operations.paint_status 的 painting），现在另算「水泵开不开」
+# （route_operations.pump_output，/line/trace paint.pump，web 端水泵按它）：
+#   提前开 PUMP_LEAD_S 秒：车在这条线的助跑上、按此刻车速离喷线起点不到这么久就开；定位可信、车在动、喷头离这条线
+#     延长线的横偏不到起喷门槛 PAINT_START_MAX_OFFSET_M 才开（同「起喷差 5 cm 以上必须停喷」）。
+#   推迟关 PUMP_LAG_S 秒：这一截正常喷完（不是暂停、急停、卫星断等保护停喷）后再开这么久；只在同一段、车还在往前开
+#     （PUMP_MIN_SPEED_MPS 以上）时，转去下一段或车停下就关——不在转弯上乱喷、不在原地积一滩。直线线尾后面只有约 0.4 m
+#     开出段（route_plan.LINE_RUN_OUT_M），推迟关实际最多到车开出这段停下。虚线的空白处同样提前开、推迟关，空白变短。
+# 「喷不喷」本身（起喷门槛、欠喷检查、补喷、融合按喷线对车头）照旧按图纸算，不跟着挪。
+# app 改（route pump_timing，lead_s / lag_s），车存 pump_timing.json，马上生效（作业中也是）。出厂都是 0，照图纸开关。
+PUMP_LEAD_S = 0.0
+PUMP_LAG_S = 0.0
+PUMP_TIMING_MAX_S = 3.0
+PUMP_TIMING_STEP_S = 0.1
+PUMP_MIN_SPEED_MPS = 0.05

@@ -172,10 +172,12 @@ SPEED_TIERS = ('low', 'med', 'high')
 LINE_ACTIONS = ('stop',)
 # orient：单天线定车头（车往前直走约半米，按行驶轨迹定出车头后停下，line_mission._begin_orient）
 # track_lag：手动改走向滞后上限 max_deg（度，user_rules.TRACK_LAG_MANUAL_*；车存盘，没作业马上生效、作业中等结束）
+# pump_timing：水泵提前开 lead_s、推迟关 lag_s（秒，0–PUMP_TIMING_MAX_S；车存盘，马上生效，user_rules.PUMP_*）
 ROUTE_ACTIONS = ('set', 'start', 'start_current', 'clear', 'pause', 'preview', 'resume', 'rework', 'field_start', 'imu_hold', 'end', 'speed',
-                 'orient', 'track_lag')
+                 'orient', 'track_lag', 'pump_timing')
 TRACK_LAG_LIMITS_DEG = (0.1, 1.0)      # 同 user_rules.TRACK_LAG_MANUAL_MIN_DEG / MAX_DEG（这里不 clamp，超出直接拒绝）
-START_ENDS = ('auto', 'first', 'last')   # 同 route_plan.START_ENDS：开始作业开放路线从哪头画（app 开始确认框里选）
+START_ENDS = ('auto', 'first', 'last')
+PUMP_TIMING_MAX_S = 3.0                 # 同 user_rules.PUMP_TIMING_MAX_S（超出直接拒绝）   # 同 route_plan.START_ENDS：开始作业开放路线从哪头画（app 开始确认框里选）
 STRAIGHT_ACTIONS = ('go', 'stop')
 NETWORK_MODES = ('hotspot', 'client')     # 车自己发热点 / 连现场 WiFi（car_network.py）
 RTK_STALE_S = 2.0      # /gnss/status 2 Hz
@@ -306,6 +308,11 @@ def parse_command(text):
                 raise CommandError('改滞后上限需要有效指令 id')
             lo, hi = TRACK_LAG_LIMITS_DEG
             out['max_deg'] = _route_distance(msg.get('max_deg'), 'max_deg', lo, hi)
+        if action == 'pump_timing':
+            if not isinstance(msg.get('id'), str) or not 1 <= len(msg['id']) <= 32:
+                raise CommandError('改水泵开关时机需要有效指令 id')
+            for key in ('lead_s', 'lag_s'):
+                out[key] = _route_distance(msg.get(key), key, 0.0, PUMP_TIMING_MAX_S)
         if action=='field_start':
             token=msg.get('preview_token')
             if not isinstance(token,str) or not 1<=len(token)<=80:raise CommandError('缺少规划标识')
@@ -631,7 +638,15 @@ def line_telemetry(line, now):
         # 走向滞后（地图状态栏）：deg 此刻的模型滞后角（走向 − 车头，度，没算过为 None）、max_deg 正在用的上限、
         # saved_max_deg 存着的（和 max_deg 不同 = 作业结束后换上）、follow_m 跟上距离、min_deg / max_allowed_deg 可改范围；旧车端没有为 None
         'track_lag': _line_track_lag(ln.get('track_lag')),
+        # 水泵开关时机（真实模式作业中）：lead_s 提前开、lag_s 推迟关（秒）、max_s 可设上限、step_s 步长；旧车端没有为 None
+        'pump_timing': _line_pump_timing(ln.get('pump_timing')),
     }
+
+
+def _line_pump_timing(t):
+    if not isinstance(t, dict) or _num(t.get('lead_s')) is None or _num(t.get('lag_s')) is None:
+        return None
+    return {k: _num(t.get(k)) for k in ('lead_s', 'lag_s', 'max_s', 'step_s')}
 
 
 def _line_track_lag(t):
