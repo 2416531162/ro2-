@@ -126,10 +126,8 @@ class ArcEntry(unittest.TestCase):
                     secs, _, how = self.go(car, turn_radius=1.25, entry_space_m=.5, **kw)
                     self.assertEqual(how, 'arc')
                     self.assertEqual(len(secs), 1)
-                    # 泪滴形的圈反打收尾时先直着 ENTRY_ARC_REVERSE_SETTLE_M 再接助跑（11-28 晚）
-                    got = runup_straight(secs[0])
-                    want = runup or rp.RUN_UP_M
-                    self.assertTrue(abs(got - want) < 1e-6 or abs(got - want - rp.ENTRY_ARC_REVERSE_SETTLE_M) < 1e-6, (got, want))
+                    # 助跑就是 app 设的，不加长（11-29：泪滴形的圈反打收尾时不再多直 ENTRY_ARC_REVERSE_SETTLE_M，用户「最多2m」）
+                    self.assertAlmostEqual(runup_straight(secs[0]), runup or rp.RUN_UP_M, places=6)
 
     def test_turns_on_the_field_side(self):
         # 往线头外伸得不比最少的走法（ENTRY_ARC_OUTSIDE_EXTRA_M = 0 时选的，即 11-28 白天的挑法）多 ENTRY_ARC_OUTSIDE_EXTRA_M，
@@ -159,7 +157,7 @@ class ArcEntry(unittest.TestCase):
 
     def test_at_the_line_head_facing_out_turns_one_loop(self):
         # 11-28 南北线：刚画完反方向那条、喷头停在这条线头、车头朝外。原来（只挑伸得最少的）一般是 540°（一圈半）；
-        # 现在转得不比原来多、不超过约一圈，反打收尾的先直着 ENTRY_ARC_REVERSE_SETTLE_M 再接 2 m 助跑
+        # 现在转得不比原来多、不超过约一圈，反打收尾的直接接 2 m 助跑（11-29 起不再多直 ENTRY_ARC_REVERSE_SETTLE_M）
         def old_way(car, radius):
             with mock.patch.object(rp, 'ENTRY_ARC_OUTSIDE_EXTRA_M', 0.), mock.patch.object(rp, 'ENTRY_ARC_REVERSE_SETTLE_M', 0.):
                 return self.go(car, turn_radius=radius)
@@ -172,7 +170,7 @@ class ArcEntry(unittest.TestCase):
                     self.assertLess(entry_turn_rad(secs[0]), math.radians(430.))
                     old, old_m, _ = old_way(car, radius)
                     self.assertLessEqual(entry_turn_rad(secs[0]), entry_turn_rad(old[0]) + 1e-6)
-                    self.assertIn(round(runup_straight(secs[0]), 6), (rp.RUN_UP_M, rp.RUN_UP_M + rp.ENTRY_ARC_REVERSE_SETTLE_M))
+                    self.assertAlmostEqual(runup_straight(secs[0]), rp.RUN_UP_M, places=6)    # 助跑不加长（11-29）
         # 104045 那样（R 1.5 m、喷头在线头里侧 0.46 m）：原来 540°，现在一个圈、接入少 3 m 以上
         car = line_car(0., -.46, math.pi)
         secs, entry_m, _ = self.go(car, turn_radius=1.5)
