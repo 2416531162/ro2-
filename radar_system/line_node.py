@@ -500,12 +500,26 @@ def single_antenna_config(config):
                                ground_speed_still=False)
 
 
+def total_station_config(config):
+    """全站仪（user_rules.POSITION_SOURCE = 'total_station'，2026-11-29 用户「棱镜在喷嘴的上方」）：棱镜当单天线——
+    同 single_antenna_config 按 IMU 航向 + 轨迹定车头，杠杆臂换成棱镜位置（user_rules.TS_PRISM_XY，喷头正上方），
+    倾斜补偿按棱镜离地高（TS_PRISM_HEIGHT_M）由融合做（全站仪测的是棱镜中心，不像单天线接收机自己补过）。"""
+    return dataclasses.replace(single_antenna_config(config), antenna_xy=tuple(rules.TS_PRISM_XY),
+                               antenna_height_m=rules.TS_PRISM_HEIGHT_M, tilt_compensation_enabled=True)
+
+
 def main():
     import gnss_fusion   # 融合模块（协作开发，接口见 docs/GNSS_FUSION.md）
     home = os.path.expanduser('~')
     config = load_fusion_config(gnss_fusion, os.path.join(home, 'rtk', 'fusion.json'))
+    single = single_antenna_config(config)
+    if rules.POSITION_SOURCE == 'total_station':
+        # 全站仪：融合一开始就按棱镜那套；全站仪 (0, 0) 当本地坐标原点，车的本地坐标就是全站仪坐标（total_station 模块说明）
+        config = single = total_station_config(config)
     fusion = gnss_fusion.GnssFusion(config)
-    mission = LineMission(fusion, gnss_fusion, single_config=single_antenna_config(config),
+    if rules.POSITION_SOURCE == 'total_station':
+        fusion.set_origin(rules.TS_ORIGIN_LAT, rules.TS_ORIGIN_LON, rules.TS_ORIGIN_HEIGHT_M)
+    mission = LineMission(fusion, gnss_fusion, single_config=single,
                           state_path=os.path.join(home, 'rtk', 'line_state.json'),
                           log_dir=os.path.join(home, 'rtk', 'runs'),
                           route_path=os.path.join(home, 'rtk', 'route.json'))
