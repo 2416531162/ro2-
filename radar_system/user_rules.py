@@ -160,6 +160,28 @@ TS_SERIAL_PORT = '/dev/rfcomm0'
 TS_BAUD = 115200
 # 这么久没收到一个能用的点就断开重连（蓝牙断了、全站仪重启）
 TS_RECONNECT_S = 3.0
+# ---- 全站仪 LN-160 接成定位来源（2026-12-01，见 ts_station.py、docs/LN160.md「定位」） ----
+# 全站仪数据从哪来：'ln160' = 订阅 ln160 节点发的场地坐标点 /ln160/field（仪器只认一条蓝牙连接，由 ln160 节点连，
+# 全站仪节点自己不开蓝牙）；'text' = 原来的「北, 东, 高」文本行（自己开 TS_BT_MAC 蓝牙或 TS_SERIAL_PORT 串口，给别的型号用）
+TS_INPUT = 'ln160'
+# 水平角往哪边增大（从上往下看）：True 顺时针（测量仪器一般这样，ln160.polar_to_local 也是按这个写的）。
+# **真机还没核对**：手册只说 RSSPD 正数是「角度增大方向」。核对办法见 docs/LN160.md；反了只改这一项
+TS_HA_CLOCKWISE = True
+# 设站什么时候作废（**待用户确认**，先按最保守的三条）：'reconnect' 蓝牙连接换了一条（重连、节点重启、仪器关机重开）、
+# 'leveling' 仪器重新整平、'tilt' 仪器倾斜超出补偿。作废后不出点、不能开始作业，要重新设站
+TS_STATION_INVALIDATE = ('reconnect', 'leveling', 'tilt')
+# 测一个控制点：取这么久的有效读数平均，至少这么多个，三个方向的跳动都不超过这么多
+TS_STATION_CAPTURE_S = 1.0
+TS_STATION_CAPTURE_MIN = 10
+TS_STATION_CAPTURE_SPREAD_M = 0.005
+# A/B 设站限差（**先定的，等对过 LaserLevelControl 再改**）：A、B 至少隔这么远；间距「实测 − 已知」不超过；
+# 两点算出的仪器高之差不超过；C 点检核水平差不超过
+TS_STATION_MIN_AB_M = 2.0
+TS_STATION_AB_TOL_M = 0.010
+TS_STATION_HEIGHT_TOL_M = 0.020
+TS_STATION_CHECK_TOL_M = 0.010
+# 开始作业前：全站仪定位数据（和全站仪节点的状态）超过这么久没更新就不能开始（12-01 任务要求 2 s）
+TS_MAX_DATA_AGE_S = 2.0
 # 卫星可信时控制用的车头直接对齐双天线：车停着、不在喷、或差超过这么多（10-10）
 OUTPUT_SNAP_DEG = 2.0
 # 测向变浮点但主、副天线都固定：航向不确定度放宽到这么多照样走（09-27「测向变浮点不能停，靠 IMU 维持」）。

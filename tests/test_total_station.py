@@ -251,7 +251,7 @@ class NodeEntry(unittest.TestCase):
     def test_node_publishes_fixes_and_status(self):
         import total_station_node
         node = total_station_node.TotalStationNode(link=mock.Mock(kind='bluetooth', name='AA:BB'), clock=lambda: 10.0,
-                                                   start=False)
+                                                   start=False, input_mode='text')
         self.assertEqual(node.handle(b'1.0,2.0,0.5\r\n3.0,4.0,0.5\r\n', 10.0), 2)
         raw = node.publishers_['/gnss/raw'].sent
         self.assertEqual(len(raw), 2)

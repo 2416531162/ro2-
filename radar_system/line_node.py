@@ -39,6 +39,9 @@ from imu_sources import ImuSources
 import user_rules as rules
 
 SELECT_RETRY_S = 0.5
+# 全站仪模式下这些指令会让车动起来，开始前要过全站仪检查（ts_station.start_block_reason：设站、锁定、数据 2 s 内）
+TS_START_COMMANDS = ('start', 'route_start', 'route_start_current', 'route_field_start', 'route_resume',
+                     'route_rework', 'route_orient')
 # 已取消的固定基线参数（天线间距改由两根天线固定解的平面实时距离核对）；旧版 fusion.json 里可能还有，读取时丢掉
 # 已取消的参数：固定基线；2026-10-05 删掉的推算位移互检、测向基线带、双天线位置互检门限（用户：「原来的检查必须删除」）
 OBSOLETE_FUSION_KEYS = ('baseline_m', 'baseline_tol_m', 'baseline_check',
@@ -109,6 +112,10 @@ class LineNode(Node):
         self._attitude = None   # (收到时刻, 横滚°, 俯仰°, 偏航°)
         self.create_subscription(Odometry, '/odom', self.on_odom, 20)
         self.create_subscription(String, '/line/command', self.on_command, 10)
+        # 全站仪模式：开始作业前要看全站仪定位节点的状态（设站、锁定、数据新不新），见 ts_start_block
+        self._ts_status = None       # (收到时刻, /gnss/status 的 total_station 段)
+        if rules.POSITION_SOURCE == 'total_station':
+            self.create_subscription(String, '/gnss/status', self.on_gnss_status, 1)
         # 融合用 IMU 航向角（Gen5）：从 /imu/data 取航向角和陀螺交给融合，/imu 不再进融合（同一帧不送两遍）
         config = getattr(getattr(mission, 'fusion', None), 'config', None)
         self.imu_yaw_input = getattr(config, 'yaw_input', 'rate') == 'angle'
@@ -310,6 +317,22 @@ class LineNode(Node):
             # 坏帧既不刷新轮速时刻，也不重新打接收时间来掩盖积压。
             return
 
+    def on_gnss_status(self, msg):
+        try:
+            d = json.loads(msg.data)
+        except (TypeError, ValueError):
+            return
+        if isinstance(d, dict):
+            self._ts_status = (self.clock(), d.get('total_station') if isinstance(d.get('total_station'), dict) else None)
+
+    def ts_start_block(self, now):
+        """全站仪模式下不能开始作业的原因（没设站、没锁定棱镜、数据超过 2 s 没更新……），能开始返回 None。卫星模式不管。"""
+        if rules.POSITION_SOURCE != 'total_station':
+            return None
+        import ts_station
+        rx, ts = self._ts_status if self._ts_status is not None else (None, None)
+        return ts_station.start_block_reason(ts, None if rx is None else now - rx)
+
     def on_command(self, msg):
         try:
             cmd = json.loads(msg.data)
@@ -336,6 +359,8 @@ class LineNode(Node):
             self.attitude_controls.pop_result()
         elif self.attitude_controls.calibrating:
             ok, message = False, '正在执行 IMU 旋转标定，请等待完成或先停止'
+        elif cmd.get('cmd') in TS_START_COMMANDS and self.ts_start_block(self.clock()) is not None:
+            ok, message = False, self.ts_start_block(self.clock())
         else:
             ok, message = self.mission.command(cmd, self.clock())
         self.last_result = dict(ok=ok, message=message, id=cmd.get('id'), cmd=cmd.get('cmd'))

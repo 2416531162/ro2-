@@ -128,8 +128,14 @@ class TotalStationStream:
 
     def message(self, a, b, z, t_rx):
         """全站仪坐标 (a, b, 高程) → 和 um982 主天线定位同样字段的消息（lat/lon 是本地东北反算的，见模块说明）。"""
+        e, n = east_north(a, b, self.config.axes)
+        return self.message_en(e, n, z, t_rx, a=a, b=b)
+
+    def message_en(self, e, n, z, t_rx, a=None, b=None):
+        """场地坐标 (东, 北, 高) → 定位消息。LN-160（user_rules.TS_INPUT = 'ln160'）设站后直接给的就是东、北。"""
         c = self.config
-        e, n = east_north(a, b, c.axes)
+        a = n if a is None else a
+        b = e if b is None else b
         lat, lon = self.frame.geodetic(e, n)
         self.points += 1
         self.last_point = (t_rx, e, n, z)

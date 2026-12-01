@@ -17,7 +17,14 @@ App ◀──遥测 ln160──────────────────�
       {"op":"settings","settings":{...},"id":"x"}    保存参数：ISTNG → ITRGT → IATMS → OSTNG 回读
   /ln160/status   std_msgs/String JSON，5 Hz：连接状态、仪器信息、电量、最新测量、指令结果、收发日志
   /ln160/raw      std_msgs/String，每帧 "收到时刻(秒),原文"（作业记录/排查用）
+      {"op":"station_origin"}                        设站：仪器即原点（水平角 0 方向当北）
+      {"op":"station_point","name":"A","east":..,"north":..,"height":..,"pole_m":..}
+                                                     测控制点 A/B/C（已知地面点坐标 + 棱镜杆高），取 1 s 有效读数平均
+      {"op":"station_solve"}                         按 A、B 设站；{"op":"station_check"} C 点检核；{"op":"station_clear"}
   /ln160/point    geometry_msgs/PointStamped，有斜距时棱镜在仪器坐标系（frame_id ln160）里的位置
+  /ln160/field    std_msgs/String JSON，读数有效且设站有效时棱镜中心的场地坐标（东、北、高），
+                  t 是本机单调时钟的收到时刻；全站仪定位（user_rules.TS_INPUT = 'ln160'）订阅它，见 ts_station.py
+  设站状态在 /ln160/status 的 station 段，存 ~/rtk/ln160_station.json（RK3588_LN160_STATION 可改）
 记住的仪器和上次保存成功的参数存 ~/rtk/ln160.json（RK3588_LN160_STATE 可改）。
 App 上的基本操作照搬 LaserLevelControl 的全站仪控制弹窗，指令顺序见 ln160.py 开头。
 """
@@ -29,6 +36,7 @@ import select
 import sys
 import threading
 import time
+import uuid
 from collections import deque
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -97,6 +105,7 @@ class Ln160Worker:
         self.devices_at = 0.0
         self.results = deque(maxlen=8)
         self.closing_until = None
+        self.link_id = None              # 每条蓝牙连接一个标识：设站按它判断「连接换过」（ts_station）
         self.target, self.enabled, self.settings = self._load()
 
     # ---- 记住的仪器 --------------------------------------------------------
@@ -339,6 +348,7 @@ class Ln160Worker:
         self.session.start()
         self.state, self.error = 'connected', None
         self.connected_at = self.clock()
+        self.link_id = uuid.uuid4().hex[:12]
         self.attempts = 0
         self._flush()
 
@@ -378,10 +388,10 @@ class Ln160Worker:
             if data == b'':
                 return self._drop('全站仪断开了连接')
             if data:
-                t = self.wall()
+                t, t_mono = self.wall(), self.clock()
                 for line, _frame in self.session.feed(data):
                     try:
-                        self.frames.put_nowait((t, line))
+                        self.frames.put_nowait((t, t_mono, self.link_id, line))
                     except queue.Full:
                         pass
         if self.session is not None and self.session.tick() == 'reconnect':
@@ -402,6 +412,7 @@ class Ln160Worker:
         self.out.clear()
         self.connected_at = None
         self.closing_until = None
+        self.link_id = None
         if reason is not None:
             self.error = reason
             self.reconnects += 1
@@ -423,6 +434,7 @@ class Ln160Worker:
             'scanning': bool(self.bluez is not None and self.bluez.scanning),
             'devices': self.devices[:8], 'channel': self.channel,
             'connected_s': None if self.connected_at is None else round(now - self.connected_at, 1),
+            'link_id': self.link_id if self.state == 'connected' else None,
             'attempts': self.attempts, 'reconnects': self.reconnects,
             'retry_in_s': (round(max(0.0, self.next_try - now), 1)
                            if self.state == 'waiting' and self.enabled else None),
@@ -452,47 +464,80 @@ class Ln160Worker:
                    rate=num('RK3588_LN160_RATE', 0, 0, 2), average=num('RK3588_LN160_AVERAGE', 0, 0, 4))
 
 
-def attach(node, worker):
-    """把 worker 接到 ROS：订阅指令、发状态 / 原始帧 / 棱镜点。"""
+def handle_frames(worker, keeper, items):
+    """蓝牙线程收到的帧（收到时刻 wall、单调时钟、连接标识、原文）→ 要发的 (/ln160/raw 文本, 仪器坐标点, 场地点) 列表。
+    设站（keeper）每帧都看：作废规则、测控制点；读数有效且设站有效才有场地点（ts_station.StationKeeper.on_mfild）。"""
+    out = []
+    for t, t_mono, link_id, line in items:
+        raw = '%.3f,%s' % (t, ln160.printable(line))
+        f = ln160.parse_frame(line)
+        if f is None or f.cmd != 'MFILD' or f.ack is not None:
+            out.append((raw, None, None))
+            continue
+        d = ln160.parse_mfild(f.fields)
+        if not d:
+            out.append((raw, None, None))
+            continue
+        field = keeper.on_mfild(d, t_mono, link_id) if keeper is not None else None
+        point = None
+        if d['quality'] in ln160.GOOD_QUALITY:           # 失锁、倾斜、整平、仪器报错时不出点
+            point = (t,) + tuple(ln160.polar_to_local(d['distance_m'], d['v_turns'], d['h_turns']))
+        if field is not None:
+            field = dict(field, t_wall=t)
+        out.append((raw, point, field))
+    return out
+
+
+def attach(node, worker, keeper=None):
+    """把 worker 接到 ROS：订阅指令、发状态 / 原始帧 / 棱镜点 / 场地点。keeper：设站（ts_station.StationKeeper）。"""
     from std_msgs.msg import String
     from geometry_msgs.msg import PointStamped
 
     pub_status = node.create_publisher(String, '/ln160/status', 5)
     pub_raw = node.create_publisher(String, '/ln160/raw', 50)
     pub_point = node.create_publisher(PointStamped, '/ln160/point', 50)   # 只出有效读数（同 App 判定）
+    pub_field = node.create_publisher(String, '/ln160/field', 50)        # 场地坐标点（设站有效才有）
 
     def on_command(msg):
         try:
             d = json.loads(msg.data)
         except (TypeError, ValueError):
             return
-        if isinstance(d, dict):
-            worker.command(d)
+        if not isinstance(d, dict):
+            return
+        if keeper is not None and str(d.get('op') or '').startswith('station_'):
+            keeper.command(d)                            # 设站在 ROS 线程里做（和收帧同一个线程），结果在 station 段
+            publish_status()
+            return
+        worker.command(d)
 
     def publish_status():
-        pub_status.publish(String(data=json.dumps(worker.status(), ensure_ascii=False,
-                                                  separators=(',', ':'))))
+        snap = worker.status()
+        if keeper is not None:
+            keeper.on_link(snap.get('link_id'))
+            keeper.tick()
+            snap['station'] = keeper.status()
+        pub_status.publish(String(data=json.dumps(snap, ensure_ascii=False, separators=(',', ':'))))
 
     def drain():
+        items = []
         for _ in range(200):
             try:
-                t, line = worker.frames.get_nowait()
+                items.append(worker.frames.get_nowait())
             except queue.Empty:
                 break
-            pub_raw.publish(String(data='%.3f,%s' % (t, ln160.printable(line))))
-            f = ln160.parse_frame(line)
-            if f is None or f.cmd != 'MFILD' or f.ack is not None:
-                continue
-            d = ln160.parse_mfild(f.fields)
-            if not d or d['quality'] not in ln160.GOOD_QUALITY:
-                continue                                 # 失锁、倾斜、整平、仪器报错时不出点
-            x, y, z = ln160.polar_to_local(d['distance_m'], d['v_turns'], d['h_turns'])
-            p = PointStamped()
-            p.header.frame_id = 'ln160'
-            p.header.stamp.sec = int(t)
-            p.header.stamp.nanosec = int((t - int(t)) * 1e9)
-            p.point.x, p.point.y, p.point.z = x, y, z
-            pub_point.publish(p)
+        for raw, point, field in handle_frames(worker, keeper, items):
+            pub_raw.publish(String(data=raw))
+            if point is not None:
+                t, x, y, z = point
+                p = PointStamped()
+                p.header.frame_id = 'ln160'
+                p.header.stamp.sec = int(t)
+                p.header.stamp.nanosec = int((t - int(t)) * 1e9)
+                p.point.x, p.point.y, p.point.z = x, y, z
+                pub_point.publish(p)
+            if field is not None:
+                pub_field.publish(String(data=json.dumps(field, separators=(',', ':'))))
 
     node.create_subscription(String, '/ln160/command', on_command, 10)
     node.create_timer(STATUS_PERIOD_S, publish_status)
@@ -512,7 +557,9 @@ def main():
     node = Node('ln160')
     worker = Ln160Worker.from_env()
     worker.start()
-    attach(node, worker)
+    import ts_station
+    keeper = ts_station.StationKeeper(os.environ.get('RK3588_LN160_STATION', '~/rtk/ln160_station.json'))
+    attach(node, worker, keeper)
     node.create_timer(0.5, lambda: watchdog.tick('ros'))
 
     def on_signal(_sig=None, _frame=None):

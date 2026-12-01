@@ -68,6 +68,10 @@ TOPICS = {
     '/imu/selected/data': 'sensor_msgs/msg/Imu',
     '/odom': 'nav_msgs/msg/Odometry',
     '/wheel/odometry': 'std_msgs/msg/String',
+    # 全站仪 LN-160（2026-12-01）：每帧原文、场地坐标点（定位用，测延迟 tools/ts_latency.py 要它）、5 Hz 状态
+    '/ln160/raw': 'std_msgs/msg/String',
+    '/ln160/field': 'std_msgs/msg/String',
+    '/ln160/status': 'std_msgs/msg/String',
     '/tf': 'tf2_msgs/msg/TFMessage',
     '/voltage': 'std_msgs/msg/Float32',
     '/rosout': 'rcl_interfaces/msg/Log',

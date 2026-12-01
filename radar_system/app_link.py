@@ -182,7 +182,9 @@ STRAIGHT_ACTIONS = ('go', 'stop')
 NETWORK_MODES = ('hotspot', 'client')     # 车自己发热点 / 连现场 WiFi（car_network.py）
 # 全站仪 LN-160（ln160_node.py）：搜索 / 连接并记住 / 断开 / 重新配对 / 发一条 LN 指令 / 按住转动 /
 # 开始跟踪 / 刷新 / 保存参数（后三个是照 LaserLevelControl 排好的一串指令）
-LN160_OPS = ('scan', 'connect', 'disconnect', 'repair', 'send', 'jog', 'track', 'refresh', 'settings')
+LN160_OPS = ('scan', 'connect', 'disconnect', 'repair', 'send', 'jog', 'track', 'refresh', 'settings',
+             # 设站（2026-12-01，ts_station.py）：仪器即原点、测控制点 A/B/C、按 A/B 设站、C 点检核、清除
+             'station_origin', 'station_point', 'station_solve', 'station_check', 'station_clear')
 RTK_STALE_S = 2.0      # /gnss/status 2 Hz
 LINE_STALE_S = 1.5     # /line/status 5 Hz
 
@@ -329,6 +331,17 @@ def parse_command(text):
                 out['settings'] = validate_settings(msg.get('settings'))
             except ValueError as exc:
                 raise CommandError(str(exc)) from exc
+        elif op == 'station_point':
+            # 控制点：已知地面点坐标（东、北、高，米）+ 棱镜杆高；车端 ts_station 再查一遍
+            name = msg.get('name')
+            if name not in ('A', 'B', 'C'):
+                raise CommandError('ln160.station_point.name 必须是 A/B/C')
+            out['name'] = name
+            for key in ('east', 'north', 'height', 'pole_m'):
+                v = msg.get(key)
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                    raise CommandError('ln160.station_point.%s 必须是数' % key)
+                out[key] = float(v)
     elif kind == 'line':
         action = msg.get('action')
         if action not in LINE_ACTIONS:
@@ -563,7 +576,8 @@ def network_switch_blocker(snap, now):
 LN160_KEYS = ('state', 'error', 'bluetooth', 'bluetooth_error', 'target', 'enabled', 'scanning', 'devices',
               'connected_s', 'retry_in_s', 'reconnects', 'stream', 'hz', 'model', 'serial', 'battery',
               'battery_age_s', 'lights', 'busy', 'queued', 'restarts', 'bad_frames', 'rx_age_s',
-              'settings', 'settings_save', 'last_valid', 'jog', 'jog_blocked')
+              'settings', 'settings_save', 'last_valid', 'jog', 'jog_blocked',
+              'station')       # 设站状态（ts_station.StationKeeper.status）
 LN160_MFILD_KEYS = ('distance_m', 'v_deg', 'h_deg', 'layout', 'tracking', 'rotation', 'tilt', 'leveling',
                     'average', 'v_status', 'errors', 'error_text', 'local', 'age_s', 'quality', 'quality_text',
                     'height_m')
@@ -617,6 +631,31 @@ def rtk_telemetry(gnss, now):
     if g is None:
         return {'stale': True}
     n = g.get('ntrip') or {}
+    out = _rtk_section(g, n)
+    if g.get('source') == 'total_station':
+        # 全站仪定位（2026-12-01）：App 状态栏、就绪清单不该再显示卫星数和 RTK 固定解，改显示下面这些（都按真实情况）
+        out['position_source'] = 'total_station'
+        out['total_station'] = total_station_telemetry(g.get('total_station'))
+    else:
+        out['position_source'] = 'gnss'
+    return out
+
+
+def total_station_telemetry(ts):
+    """/gnss/status 的 total_station 段 → App 的全站仪定位状态：锁定、数据频率、设站、能不能开始作业（不能时的原因）。"""
+    import ts_station
+    ts = ts if isinstance(ts, dict) else {}
+    st = ts.get('station') if isinstance(ts.get('station'), dict) else {}
+    return {'input': ts.get('input'), 'connected': bool(ts.get('connected')), 'locked': bool(ts.get('locked')),
+            'lock_text': ts.get('lock_text'), 'rate_hz': _num(ts.get('rate_hz'), 1),
+            'instrument_hz': _num(ts.get('ln160_hz'), 1), 'age_s': _num(ts.get('age_s'), 1),
+            'station': {'valid': bool(st.get('valid')), 'method': st.get('method'),
+                        'method_text': st.get('method_text'), 'reason': st.get('reason')},
+            # 和走直线节点开始作业前的检查同一个函数（line_node.ts_start_block），App 就绪清单直接显示
+            'start_block': ts_station.start_block_reason(ts, 0.0)}
+
+
+def _rtk_section(g, n):
     return {'stale': False, 'fix': g.get('rtk', 'NONE'), 'sats': g.get('sats'),
             'diff_age': _num(g.get('diff_age'), 1), 'sigma_h': _num(g.get('sigma_h'), 3),
             'heading_ok': bool(g.get('heading_ok')), 'baseline_m': _num(g.get('baseline_m'), 3),

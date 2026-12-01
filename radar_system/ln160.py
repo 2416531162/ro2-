@@ -258,15 +258,21 @@ def _height(d):
     return round(d['distance_m'] * math.cos(d['v_turns'] * 2.0 * math.pi), 4)
 
 
-def polar_to_local(distance_m, v_turns, h_turns):
-    """斜距 + 天顶距 + 水平角（圈，顺时针增大）→ 以仪器中心为原点的右手系 (x, y, z)，米。
+def polar_to_local(distance_m, v_turns, h_turns, clockwise=None):
+    """斜距 + 天顶距 + 水平角（圈）→ 以仪器中心为原点的右手系 (x, y, z)，米。
 
     x 指向水平角 0 方向，y 在其左侧（逆时针 90°），z 向上（REP-103）。仪器还没设站定向，这只是仪器自己的坐标。
+    clockwise：水平角是否顺时针增大；None 按 user_rules.TS_HA_CLOCKWISE（默认顺时针，真机还没核对，
+    反了只改那一项，/ln160/point、App 上的仪器坐标、定位换算一起跟着变）。
     """
+    if clockwise is None:
+        import user_rules
+        clockwise = user_rules.TS_HA_CLOCKWISE
     v = v_turns * 2.0 * math.pi
     h = h_turns * 2.0 * math.pi
     hd = distance_m * math.sin(v)
-    return hd * math.cos(h), -hd * math.sin(h), distance_m * math.cos(v)
+    y = hd * math.sin(h)
+    return hd * math.cos(h), (-y if clockwise else y), distance_m * math.cos(v)
 
 
 # ---------------------------------------------------------------------------
