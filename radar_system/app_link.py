@@ -180,6 +180,9 @@ START_ENDS = ('auto', 'first', 'last')
 PUMP_TIMING_MAX_S = 3.0                 # 同 user_rules.PUMP_TIMING_MAX_S（超出直接拒绝）   # 同 route_plan.START_ENDS：开始作业开放路线从哪头画（app 开始确认框里选）
 STRAIGHT_ACTIONS = ('go', 'stop')
 NETWORK_MODES = ('hotspot', 'client')     # 车自己发热点 / 连现场 WiFi（car_network.py）
+# 全站仪 LN-160（ln160_node.py）：搜索 / 连接并记住 / 断开 / 重新配对 / 发一条 LN 指令 / 按住转动 /
+# 开始跟踪 / 刷新 / 保存参数（后三个是照 LaserLevelControl 排好的一串指令）
+LN160_OPS = ('scan', 'connect', 'disconnect', 'repair', 'send', 'jog', 'track', 'refresh', 'settings')
 RTK_STALE_S = 2.0      # /gnss/status 2 Hz
 LINE_STALE_S = 1.5     # /line/status 5 Hz
 
@@ -293,6 +296,39 @@ def parse_command(text):
         if mode not in NETWORK_MODES:
             raise CommandError('network.mode 必须是 ' + '/'.join(NETWORK_MODES))
         out['mode'] = mode
+    elif kind == 'ln160':
+        # 全站仪：App → 网页服务 → /ln160/command → ln160 节点 → 车载蓝牙 SPP → LN-160。
+        # ack 只表示已转发；指令执行结果看遥测 ln160.results（按 id）。
+        op = msg.get('op')
+        if op not in LN160_OPS:
+            raise CommandError('ln160.op 必须是 ' + '/'.join(LN160_OPS))
+        out['op'] = op
+        if op == 'connect':
+            from ln160_link import normalize_address
+            try:
+                out['address'] = normalize_address(msg.get('address'))
+            except ValueError as exc:
+                raise CommandError(str(exc)) from exc
+            name = msg.get('name')
+            out['name'] = name[:64] if isinstance(name, str) else ''
+        elif op == 'send':
+            from ln160 import validate_send
+            try:
+                out['cmd'], out['params'] = validate_send(msg.get('cmd'), msg.get('params'))
+            except ValueError as exc:
+                raise CommandError(str(exc)) from exc
+        elif op == 'jog':
+            for axis in ('h', 'v'):
+                value = msg.get(axis, 0)
+                if type(value) is not int or not -12 <= value <= 12:
+                    raise CommandError('ln160.jog.%s 必须是 -12–12 的整数' % axis)
+                out[axis] = value
+        elif op == 'settings':
+            from ln160 import validate_settings
+            try:
+                out['settings'] = validate_settings(msg.get('settings'))
+            except ValueError as exc:
+                raise CommandError(str(exc)) from exc
     elif kind == 'line':
         action = msg.get('action')
         if action not in LINE_ACTIONS:
@@ -522,6 +558,39 @@ def network_switch_blocker(snap, now):
     if v is not None and abs(v) > 0.05:
         return '车还在动，停稳再切'
     return None
+
+
+LN160_KEYS = ('state', 'error', 'bluetooth', 'bluetooth_error', 'target', 'enabled', 'scanning', 'devices',
+              'connected_s', 'retry_in_s', 'reconnects', 'stream', 'hz', 'model', 'serial', 'battery',
+              'battery_age_s', 'lights', 'busy', 'queued', 'restarts', 'bad_frames', 'rx_age_s',
+              'settings', 'settings_save', 'last_valid', 'jog', 'jog_blocked')
+LN160_MFILD_KEYS = ('distance_m', 'v_deg', 'h_deg', 'layout', 'tracking', 'rotation', 'tilt', 'leveling',
+                    'average', 'v_status', 'errors', 'error_text', 'local', 'age_s', 'quality', 'quality_text',
+                    'height_m')
+
+
+def ln160_telemetry(s, now):
+    """ln160 节点的 /ln160/status → 遥测 ln160（全站仪页）。车端没有这个节点时 None（不带这一项，
+    App 显示车端版本不支持）；节点 3 s 没更新报 state=node_down。日志只带最近 12 条，结果 6 条。"""
+    if not isinstance(s, dict):
+        return None
+    if _fresh(s, now, 3.0) is None:
+        return {'state': 'node_down'}
+    out = {k: s.get(k) for k in LN160_KEYS if k in s}
+    fw = s.get('firmware')
+    if isinstance(fw, list):
+        # ONUMB 第 3 个起是各模块固件版本；App 只显示第一个（同 LaserLevelControl）
+        first = next((str(x) for x in fw if isinstance(x, str) and x.strip()), None)
+        if first:
+            out['firmware'] = first[:40]
+    m = s.get('mfild')
+    if isinstance(m, dict):
+        out['mfild'] = {k: m.get(k) for k in LN160_MFILD_KEYS if k in m}
+    for key, n in (('results', 6), ('log', 12)):
+        items = s.get(key)
+        if isinstance(items, list):
+            out[key] = [i for i in items if isinstance(i, dict)][-n:]
+    return out
 
 
 def network_telemetry(n):
@@ -879,6 +948,9 @@ def build_telemetry(snap, *, now, seq):
     drivers = drivers_telemetry(snap.get('oid_tuning'), now)
     if drivers is not None:
         out['drivers'] = drivers
+    ln = ln160_telemetry(snap.get('ln160'), now)
+    if ln is not None:
+        out['ln160'] = ln
     return out
 
 

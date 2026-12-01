@@ -15,6 +15,9 @@ case "${1:-}" in
   line) exec "$RK3588_PYTHON" -u "$ROOT/radar_system/line_node.py" ;;
   # 作业自动记录（排查问题用）：点「开始作业」就把这次作业的原始数据存到 ~/rtk/jobs，只订阅、不控制
   jobrec) exec "$RK3588_PYTHON" -u "$ROOT/radar_system/job_recorder.py" ;;
+  # 全站仪 LN-160：车载蓝牙经 SPP 连仪器，App 经网页服务控制（/ln160/command、/ln160/status）。
+  # 没选过仪器时只待机，不扫描、不连接
+  ln160) exec "$RK3588_PYTHON" -u "$ROOT/radar_system/ln160_node.py" ;;
   # USB 接入的 IMU762 独立读取入口，必须指定专用串口；不自动切换车辆的 IMU。
   imu762)
     : "${IMU762_PORT:?请设置 IMU762_PORT 为专用 USB 串口路径}"
@@ -27,5 +30,5 @@ case "${1:-}" in
     exec "$RK3588_PYTHON" -u "$ROOT/rion_protocol/sch16t_imu.py" --ros-args --params-file "$ROOT/rion_protocol/sch16t.yaml" ;;
   # 网页 + 平板 app 的 WebSocket
   web) exec bash "$ROOT/radar_system/run_web.sh" ;;
-  *) echo 'Expected chassis|rtk|line|jobrec|imu|imu762|web' >&2; exit 2 ;;
+  *) echo 'Expected chassis|rtk|line|jobrec|ln160|imu|imu762|web' >&2; exit 2 ;;
 esac

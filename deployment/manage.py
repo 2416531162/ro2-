@@ -24,7 +24,8 @@ TREES = ('robot_core', 'radar_system', 'wheeltec_protocol', 'oid_protocol', 'rio
 # imu：Gen5 是 HDA536T 驱动（发融合要的 /imu 和姿态 /imu/data），旧车是 imu_filter_madgwick；
 # jobrec：作业自动记录（radar_system/job_recorder.py），点开始作业就把原始数据存到 ~/rtk/jobs，排查问题用；
 # web：网页 + 平板 app 的 WebSocket。底盘驱动（rk3588-wheeltec）另起。
-COMPONENTS = ('web', 'rtk', 'line', 'imu', 'jobrec')
+# ln160：全站仪 LN-160（radar_system/ln160_node.py），车载蓝牙 SPP 连仪器，App 控制；不控制底盘。
+COMPONENTS = ('web', 'rtk', 'line', 'imu', 'jobrec', 'ln160')
 PROFILES = {'rtk': COMPONENTS}
 DEFAULT_PROFILE = 'rtk'
 # 服务用哪个账号跑：activate 默认用执行 sudo 的账号（Jetson 车上就是 wheeltec，正点原子 RK3588 上是板子的登录账号）

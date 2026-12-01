@@ -356,6 +356,9 @@ class WebBridgeNode(Node):
         self._oid_trace_at = 0.0
         self.sub_oid_trace = self.create_subscription(String, '/oid/trace', self.oid_trace_cb, 1)
         self.pub_oid_tune = self.create_publisher(String, '/oid/tune', 10)
+        # 全站仪 LN-160（ln160_node）：状态转给 app（遥测 ln160），app 的指令转给 /ln160/command
+        self.sub_ln160 = self.create_subscription(String, '/ln160/status', self.ln160_status_cb, 1)
+        self.pub_ln160 = self.create_publisher(String, '/ln160/command', 10)
 
         self.get_logger().info('>>> 底盘、RTK、走直线节点状态已连接')
 
@@ -494,6 +497,9 @@ class WebBridgeNode(Node):
 
     def gnss_status_cb(self, msg):
         self._store_status('gnss', msg)
+
+    def ln160_status_cb(self, msg):
+        self._store_status('ln160', msg)
 
     def oid_status_cb(self, msg):
         try:
@@ -912,6 +918,15 @@ class RadarHTTPHandler(http.server.BaseHTTPRequestHandler):
                             reply(cmd, True, 'forwarded')
                         except ValueError as exc:
                             reply(cmd,False,str(exc))
+                elif kind == 'ln160':
+                    # 全站仪：只转发，不碰底盘；执行结果看遥测 ln160.results
+                    if bridge_node is None:
+                        reply(cmd, False, '车端服务未就绪')
+                    else:
+                        bridge_node.pub_ln160.publish(String(data=json.dumps(
+                            {k: v for k, v in cmd.items() if k != 'type'}, ensure_ascii=False)))
+                        if cmd['op'] != 'jog':
+                            reply(cmd, True, 'forwarded')
                 elif kind == 'view':
                     APP_VIEW.set(session, cmd['file'])
                 elif kind == 'network':

@@ -194,8 +194,34 @@ def check_web():
         node.destroy_node()
 
 
+def check_ln160():
+    """全站仪节点：真 rclpy 建发布/订阅（消息类型都找得到），蓝牙用假的（冒烟不扫描、不连仪器），
+    一条 /ln160/command 能进到蓝牙线程，状态能序列化。"""
+    import json
+    import tempfile
+    import ln160_node
+    from rclpy.node import Node
+
+    def no_bluetooth():
+        raise RuntimeError('smoke')
+
+    with tempfile.TemporaryDirectory(prefix='ln160-smoke-') as root:
+        worker = ln160_node.Ln160Worker(state_path=os.path.join(root, 'ln160.json'), bluez_factory=no_bluetooth)
+        node = Node('ln160_smoke')
+        try:
+            ln160_node.attach(node, worker)
+            worker.command({'op': 'send', 'cmd': 'MBATT', 'id': 'smoke'})
+            worker.step()
+            worker._publish_snapshot()
+            snap = worker.status()
+            json.dumps(snap, allow_nan=False)
+            assert snap['bluetooth'] is False and snap['results'][-1]['id'] == 'smoke', snap
+        finally:
+            node.destroy_node()
+
+
 CHECKS = {'rtk': check_rtk, 'line': check_line, 'imu': check_imu, 'oid': check_oid, 'jobrec': check_jobrec,
-          'web': check_web}
+          'ln160': check_ln160, 'web': check_web}
 
 
 def main(names=None):
