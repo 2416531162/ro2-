@@ -15,10 +15,17 @@ App ◀──遥测 ln160──────────────────�
       {"op":"track","id":"x"}                        开始跟踪：SFILD → SMOTR → RTRCK,0 → 重开数据流
       {"op":"refresh","id":"x"}                      刷新：ONUMB → MBATT → OSTNG
       {"op":"settings","settings":{...},"id":"x"}    保存参数：ISTNG → ITRGT → IATMS → OSTNG 回读
+      {"op":"station","action":...,"id":"x"}         设站（见 ln160_station.StationManager.command）：
+          origin 仪器即原点 / manual 手工设站 / known 填控制点 / clear_point / capture 采控制点 / cancel / apply 应用 A/B
   /ln160/status   std_msgs/String JSON，5 Hz：连接状态、仪器信息、电量、最新测量、指令结果、收发日志
   /ln160/raw      std_msgs/String，每帧 "收到时刻(秒),原文"（作业记录/排查用）
   /ln160/point    geometry_msgs/PointStamped，有斜距时棱镜在仪器坐标系（frame_id ln160）里的位置
-记住的仪器和上次保存成功的参数存 ~/rtk/ln160.json（RK3588_LN160_STATE 可改）。
+  /ln160/site_point  std_msgs/String JSON，棱镜中心的场地坐标（东、北、高，按当前设站换算），只在读数有效
+                  （valid / averaging）且坐标系有效时发：{"t":墙钟,"t_mono":本机单调时钟收到时刻,"east","north","z",
+                  "quality","mode","generation"}。全站仪定位（user_rules.TS_INPUT = 'ln160'）的 total_station_node 订阅它，
+                  仪器只有这一个蓝牙连接（2026-12-01）
+记住的仪器和上次保存成功的参数存 ~/rtk/ln160.json（RK3588_LN160_STATE 可改）；
+设站存同目录 ln160_station.json（RK3588_LN160_STATION 可改）。
 App 上的基本操作照搬 LaserLevelControl 的全站仪控制弹窗，指令顺序见 ln160.py 开头。
 """
 import errno
@@ -34,6 +41,7 @@ from collections import deque
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ln160  # noqa: E402
 import ln160_link  # noqa: E402
+import ln160_station  # noqa: E402
 
 RELEASE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BACKOFF_S = (2.0, 3.0, 5.0, 10.0, 15.0, 30.0)
@@ -67,7 +75,7 @@ class Ln160Worker:
 
     def __init__(self, state_path='~/rtk/ln160.json', adapter='hci0', pin='0000', channel=None,
                  rate=0, average=0, bluez_factory=None, open_rfcomm=None, sdp_channel=None,
-                 clock=time.monotonic, wall=time.time):
+                 clock=time.monotonic, wall=time.time, station_path=None, station=None):
         self.state_path = os.path.expanduser(state_path)
         self.adapter, self.pin, self.fixed_channel = adapter, pin, channel
         self.rate, self.average = rate, average
@@ -98,6 +106,14 @@ class Ln160Worker:
         self.results = deque(maxlen=8)
         self.closing_until = None
         self.target, self.enabled, self.settings = self._load()
+        # 设站（仪器读数 → 场地坐标）：只在蓝牙线程里用
+        if station is None:
+            import user_rules
+            station = ln160_station.StationManager(
+                station_path or os.path.join(os.path.dirname(self.state_path), 'ln160_station.json'),
+                clockwise=user_rules.TS_LN160_HZ_CLOCKWISE, qualities=user_rules.TS_LN160_QUALITIES)
+        self.station = station
+        self.site_points = queue.Queue(maxsize=500)
 
     # ---- 记住的仪器 --------------------------------------------------------
     def _load(self):
@@ -163,6 +179,7 @@ class Ln160Worker:
     def step(self):
         """蓝牙线程的一拍（测试里直接调）。"""
         self._ensure_bluez()
+        self.station.tick(self.clock())
         while True:
             try:
                 msg = self.commands.get_nowait()
@@ -208,6 +225,18 @@ class Ln160Worker:
         if msg.get('id'):
             r['id'] = str(msg['id'])[:32]
         self.results.append(r)
+
+    def _accept(self, msg, text):
+        r = {'t': round(self.wall(), 3), 'cmd': str(msg.get('op')), 'ok': True, 'message': text, 'origin': 'car'}
+        if msg.get('id'):
+            r['id'] = str(msg['id'])[:32]
+        self.results.append(r)
+
+    def _station_event(self, kind):
+        """操作员动作让坐标系作废（照搬 LaserLevelControl）：如实记一条结果给 App。"""
+        if self.station.operator_event(kind):
+            self.results.append({'t': round(self.wall(), 3), 'cmd': 'station', 'ok': False, 'origin': 'car',
+                                 'message': '坐标系已作废：%s，需重新设站' % self.station.reason})
 
     def _live(self, msg):
         """连着且不在断开中时返回会话，否则记一条失败结果。"""
@@ -256,6 +285,8 @@ class Ln160Worker:
         elif op == 'disconnect':
             self.enabled = False
             self._save()
+            if self.session is not None:
+                self._station_event('disconnect')      # 操作员断开要先停转、停跟踪：同 LaserLevelControl 作废
             if self.session is not None and self.sock is not None:
                 # 先停转（点动、跟踪都停），等 SMOTR 应答或 2.6 s 再关串口
                 self.session.jog(0, 0)
@@ -283,7 +314,11 @@ class Ln160Worker:
                 cmd, params = ln160.validate_send(msg.get('cmd'), msg.get('params'))
                 session.send(cmd, params, origin='app', req_id=msg.get('id'))
             except ValueError as exc:
-                self._reject(msg, str(exc))
+                return self._reject(msg, str(exc))
+            if cmd in ('LSLON', 'LSLOF'):
+                self._station_event('leveling')
+            elif cmd == 'SMOTR':
+                self._station_event('stop_tracking')
         elif op == 'jog':
             h, v = msg.get('h', 0), msg.get('v', 0)
             if not all(type(x) is int and -12 <= x <= 12 for x in (h, v)):
@@ -306,6 +341,11 @@ class Ln160Worker:
             except ValueError as exc:
                 return self._reject(msg, str(exc))
             session.save_settings(values, req_id=str(msg['id'])[:32] if msg.get('id') else None)
+            self._station_event('settings')
+        elif op == 'station':
+            ok, text = self.station.command(msg, self.clock(), self.wall(),
+                                            connected=self.session is not None and self.closing_until is None)
+            (self._accept if ok else self._reject)(msg, text)
         else:
             self._reject(msg, '不认识的全站仪操作')
 
@@ -339,6 +379,7 @@ class Ln160Worker:
         self.session.start()
         self.state, self.error = 'connected', None
         self.connected_at = self.clock()
+        self.station.connected(self.connected_at, self.wall())
         self.attempts = 0
         self._flush()
 
@@ -379,16 +420,26 @@ class Ln160Worker:
                 return self._drop('全站仪断开了连接')
             if data:
                 t = self.wall()
-                for line, _frame in self.session.feed(data):
+                t_mono = self.clock()
+                for line, frame in self.session.feed(data):
                     try:
                         self.frames.put_nowait((t, line))
                     except queue.Full:
                         pass
+                    if frame.cmd == 'MFILD' and frame.ack is None:
+                        p = self.station.on_mfild(ln160.parse_mfild(frame.fields), t_mono, t)
+                        if p is not None:
+                            try:
+                                self.site_points.put_nowait(p)
+                            except queue.Full:
+                                pass
         if self.session is not None and self.session.tick() == 'reconnect':
             return self._drop('开着数据流却 10 s 没收到数据，重连')
         self._flush()
 
     def _drop(self, reason, reconnect=True):
+        if self.sock is not None:
+            self.station.disconnected(self.clock())
         sock, self.sock = self.sock, None
         if sock is not None:
             try:
@@ -433,6 +484,7 @@ class Ln160Worker:
             results += snap.get('results') or []
         results.sort(key=lambda r: r.get('t') or 0)
         snap['results'] = results[-8:]
+        snap['station'] = self.station.status(now)
         with self.lock:
             self.snapshot = snap
 
@@ -445,7 +497,9 @@ class Ln160Worker:
                 return default
             return v if lo <= v <= hi else default
         ch = env.get('RK3588_LN160_CHANNEL')
+        station = env.get('RK3588_LN160_STATION')
         return cls(state_path=env.get('RK3588_LN160_STATE', '~/rtk/ln160.json'),
+                   station_path=os.path.expanduser(station) if station else None,
                    adapter=env.get('RK3588_LN160_ADAPTER', 'hci0'),
                    pin=env.get('RK3588_LN160_PIN', '0000'),
                    channel=int(ch) if ch and ch.isdigit() and 1 <= int(ch) <= 30 else None,
@@ -460,6 +514,7 @@ def attach(node, worker):
     pub_status = node.create_publisher(String, '/ln160/status', 5)
     pub_raw = node.create_publisher(String, '/ln160/raw', 50)
     pub_point = node.create_publisher(PointStamped, '/ln160/point', 50)   # 只出有效读数（同 App 判定）
+    pub_site = node.create_publisher(String, '/ln160/site_point', 50)     # 场地坐标（设站后），给全站仪定位
 
     def on_command(msg):
         try:
@@ -474,6 +529,12 @@ def attach(node, worker):
                                                   separators=(',', ':'))))
 
     def drain():
+        for _ in range(200):
+            try:
+                site = worker.site_points.get_nowait()
+            except queue.Empty:
+                break
+            pub_site.publish(String(data=json.dumps(site, allow_nan=False, separators=(',', ':'))))
         for _ in range(200):
             try:
                 t, line = worker.frames.get_nowait()

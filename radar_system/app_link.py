@@ -181,8 +181,12 @@ PUMP_TIMING_MAX_S = 3.0                 # 同 user_rules.PUMP_TIMING_MAX_S（超
 STRAIGHT_ACTIONS = ('go', 'stop')
 NETWORK_MODES = ('hotspot', 'client')     # 车自己发热点 / 连现场 WiFi（car_network.py）
 # 全站仪 LN-160（ln160_node.py）：搜索 / 连接并记住 / 断开 / 重新配对 / 发一条 LN 指令 / 按住转动 /
-# 开始跟踪 / 刷新 / 保存参数（后三个是照 LaserLevelControl 排好的一串指令）
-LN160_OPS = ('scan', 'connect', 'disconnect', 'repair', 'send', 'jog', 'track', 'refresh', 'settings')
+# 开始跟踪 / 刷新 / 保存参数（后三个是照 LaserLevelControl 排好的一串指令）/ 设站（station，见 ln160_station）
+LN160_OPS = ('scan', 'connect', 'disconnect', 'repair', 'send', 'jog', 'track', 'refresh', 'settings', 'station')
+# 设站操作：仪器即原点 / 手工设站 / 填控制点 / 清控制点 / 采控制点 / 取消采集 / 应用 A/B 设站
+LN160_STATION_ACTIONS = ('origin', 'manual', 'known', 'clear_point', 'capture', 'cancel', 'apply')
+LN160_STATION_FIELDS = {'manual': ('east', 'north', 'elevation', 'zero_azimuth_deg'),
+                        'known': ('east', 'north', 'z', 'prism_height')}
 RTK_STALE_S = 2.0      # /gnss/status 2 Hz
 LINE_STALE_S = 1.5     # /line/status 5 Hz
 
@@ -329,6 +333,20 @@ def parse_command(text):
                 out['settings'] = validate_settings(msg.get('settings'))
             except ValueError as exc:
                 raise CommandError(str(exc)) from exc
+        elif op == 'station':
+            action = msg.get('action')
+            if action not in LN160_STATION_ACTIONS:
+                raise CommandError('ln160.station.action 必须是 ' + '/'.join(LN160_STATION_ACTIONS))
+            out['action'] = action
+            if action in ('known', 'clear_point', 'capture'):
+                if msg.get('point') not in ('A', 'B', 'C'):
+                    raise CommandError('ln160.station.point 必须是 A/B/C')
+                out['point'] = msg['point']
+            for key in LN160_STATION_FIELDS.get(action, ()):
+                value = msg.get(key)
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                    raise CommandError('ln160.station.%s 必须是有限数' % key)
+                out[key] = float(value)
     elif kind == 'line':
         action = msg.get('action')
         if action not in LINE_ACTIONS:
@@ -563,7 +581,9 @@ def network_switch_blocker(snap, now):
 LN160_KEYS = ('state', 'error', 'bluetooth', 'bluetooth_error', 'target', 'enabled', 'scanning', 'devices',
               'connected_s', 'retry_in_s', 'reconnects', 'stream', 'hz', 'model', 'serial', 'battery',
               'battery_age_s', 'lights', 'busy', 'queued', 'restarts', 'bad_frames', 'rx_age_s',
-              'settings', 'settings_save', 'last_valid', 'jog', 'jog_blocked')
+              'settings', 'settings_save', 'last_valid', 'jog', 'jog_blocked',
+              # 设站（ln160_station.StationManager.status）：模式、有效与否和原因、设站值、断开记录、控制点和采集、计算结果
+              'station')
 LN160_MFILD_KEYS = ('distance_m', 'v_deg', 'h_deg', 'layout', 'tracking', 'rotation', 'tilt', 'leveling',
                     'average', 'v_status', 'errors', 'error_text', 'local', 'age_s', 'quality', 'quality_text',
                     'height_m')
@@ -646,6 +666,10 @@ def rtk_telemetry(gnss, now):
                                                    'sigma_deg', 'ref_m', 'valid')},
                 # 双天线测出的车头方向（ENU 度，东 0 逆时针）：只在测向有效时给
                 yaw_deg=_num(g['heading'].get('yaw_deg'), 2) if g['heading'].get('valid') is True else None),
+            # 定位来源：'total_station' 时 App 不显示卫星数 / RTK 固定解，改显示全站仪锁定、数据频率和设站（用户 12-01）
+            'position_source': 'total_station' if g.get('source') == 'total_station' else 'gnss',
+            'total_station': total_station_telemetry(g.get('total_station')) if g.get('source') == 'total_station'
+            else None,
             'ntrip': {'configured': bool(n.get('configured')), 'connected': bool(n.get('connected')),
                       **({'enabled': n['enabled']} if isinstance(n.get('enabled'), bool) else {}),
                       'error': n.get('error'), 'age_s': _num(n.get('age_s'), 1),
@@ -653,6 +677,21 @@ def rtk_telemetry(gnss, now):
                       'bytes': n.get('bytes', 0),
                       # 车端 CORS 暂停的原因：'tablet' = 数据来自平板（WiFi 或蓝牙转发），差分由平板自己连；没暂停为 None
                       'paused': n.get('paused') if n.get('paused') in ('tablet',) else None}}
+
+
+def total_station_telemetry(ts):
+    """/gnss/status 的 total_station 段 → App：连没连、频率、最近一点多久以前、锁定、设站、不能开始作业的原因。"""
+    if not isinstance(ts, dict):
+        return None
+    ln = ts.get('ln160') if isinstance(ts.get('ln160'), dict) else {}
+    st = ln.get('station') if isinstance(ln.get('station'), dict) else {}
+    return {'input': ts.get('input'), 'connected': bool(ts.get('connected')), 'error': ts.get('error'),
+            'rate_hz': _num(ts.get('rate_hz'), 1), 'age_s': _num(ts.get('age_s'), 2),
+            'instrument_hz': _num(ln.get('hz'), 1), 'quality': ln.get('quality'),
+            'quality_text': ln.get('quality_text'), 'locked': ln.get('quality') in ('valid', 'averaging'),
+            'station': {k: st.get(k) for k in ('mode', 'mode_text', 'valid', 'reason', 'generation', 'gap',
+                                               'disconnected_s', 'hz_clockwise')} if st else None,
+            'start_problem': ts.get('start_problem'), 'latency_s': _num(ts.get('latency_s'), 3)}
 
 
 def line_telemetry(line, now):

@@ -128,8 +128,13 @@ class TotalStationStream:
 
     def message(self, a, b, z, t_rx):
         """全站仪坐标 (a, b, 高程) → 和 um982 主天线定位同样字段的消息（lat/lon 是本地东北反算的，见模块说明）。"""
+        e, n = east_north(a, b, self.config.axes)
+        return self.message_en(e, n, z, t_rx, raw=(a, b))
+
+    def message_en(self, e, n, z, t_rx, raw=None):
+        """场地坐标 (东, 北, 高) → 定位消息。LN-160 走这条（ln160 节点已按设站换算成东、北，不看 TS_AXES）。"""
         c = self.config
-        e, n = east_north(a, b, c.axes)
+        a, b = raw if raw is not None else (e, n)
         lat, lon = self.frame.geodetic(e, n)
         self.points += 1
         self.last_point = (t_rx, e, n, z)
@@ -148,3 +153,53 @@ class TotalStationStream:
                     east=None if lp is None else round(lp[1], 4), north=None if lp is None else round(lp[2], 4),
                     height=None if lp is None else round(lp[3], 4), axes=self.config.axes,
                     latency_s=self.config.latency_s)
+
+
+def ln160_summary(s, now_wall):
+    """ln160 节点的 /ln160/status → 全站仪定位关心的几项（给 /gnss/status 和开始作业检查）。s 为 None 时 None。"""
+    if not isinstance(s, dict):
+        return None
+    m = s.get('mfild') if isinstance(s.get('mfild'), dict) else {}
+    st = s.get('station') if isinstance(s.get('station'), dict) else {}
+    t = s.get('t')
+    return {
+        'state': s.get('state'), 'error': s.get('error'),
+        'status_age_s': round(now_wall - t, 2) if isinstance(t, (int, float)) else None,
+        'hz': s.get('hz'), 'quality': m.get('quality'), 'quality_text': m.get('quality_text'),
+        'tracking': m.get('tracking'), 'mfild_age_s': m.get('age_s'),
+        'station': {k: st.get(k) for k in ('mode', 'mode_text', 'valid', 'reason', 'station', 'generation',
+                                           'hz_clockwise', 'gap', 'disconnected_s')},
+    }
+
+
+LOCK_TEXT = {'tracking_lost': '棱镜失锁（仪器在搜索）', 'not_tracking': '仪器没在跟踪', 'rotating': '仪器在转动',
+             'tilt': '仪器倾斜超出补偿范围', 'leveling': '仪器在整平', 'no_distance': '没有斜距',
+             'waiting_distance': '斜距还没刷新', 'out_of_range': '斜距超出 0.9–130 m', 'angle_range': '竖直角超范围',
+             'error': '仪器报错'}
+
+
+def start_problem(summary, point_age_s, max_age_s, good=('valid', 'averaging'), status_max_age_s=2.0):
+    """全站仪模式能不能开始作业（用户 12-01：没设站、没锁定棱镜、数据超过 2 s 没更新都不能开始，App 如实说明原因）。
+    summary：ln160_summary 的结果（None = 没收到 ln160 节点的状态）；point_age_s：最近一个定位点多久以前（None = 没有）。
+    能开始返回 None，否则返回给操作员看的原因。"""
+    if summary is None:
+        return '全站仪节点（ln160）没运行，收不到全站仪状态'
+    age = summary.get('status_age_s')
+    if age is None or age > status_max_age_s or age < -5.0:
+        return '全站仪节点（ln160）状态 %s 没更新' % ('很久' if age is None else '%.1f s' % age)
+    if summary.get('state') != 'connected':
+        why = summary.get('error')
+        return '全站仪没连上' + ('：%s' % why if why else '')
+    st = summary.get('station') or {}
+    if not st.get('valid'):
+        if st.get('mode') in (None, 'none'):
+            return '还没设站：在全站仪页选「仪器即原点」或做 A/B 控制点设站'
+        return '坐标系已失效（%s），需重新设站；之前采的门柱和生成的场地也要重新采' % (st.get('reason') or '原因未知')
+    q = summary.get('quality')
+    if q not in good:
+        return '没锁定棱镜：%s' % LOCK_TEXT.get(q, summary.get('quality_text') or '没有测量数据')
+    if point_age_s is None:
+        return '还没收到全站仪定位点'
+    if point_age_s > max_age_s:
+        return '全站仪数据 %.1f s 没更新（超过 %.0f s 不能开始）' % (point_age_s, max_age_s)
+    return None

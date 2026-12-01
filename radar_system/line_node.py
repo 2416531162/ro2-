@@ -74,6 +74,12 @@ SINGLE_ALIGN_M = 1.0
 SINGLE_BIAS_SIGMA_DEG_S = 0.01
 MAX_STAMP_AGE_S = 0.5       # 消息头时间戳比现在早超过这么多（或在未来），就不信它，改用收到时刻
 ATTITUDE_MAX_AGE_S = 0.5    # /imu/data 超过这么久没来，就不报姿态（app 显示 —）
+# 全站仪模式（user_rules.POSITION_SOURCE = 'total_station'）下要先过开始作业检查的指令：会让车动起来的那些
+# （用户 12-01：没设站、没锁定棱镜、数据超过 2 s 没更新都不能开始，App 如实说明原因）。停止、暂停、结束、预览、
+# 删路线、改速度这些不挡
+TS_GATED_COMMANDS = ('route_orient', 'route_start', 'route_start_current', 'route_field_start', 'route_resume',
+                     'route_rework', 'route_imu_hold')
+TS_STATUS_MAX_AGE_S = 2.0   # /gnss/status（全站仪节点 2 Hz）超过这么久没来，当没有状态
 TILT_ATTACH_S = 0.1         # 旧车 /imu 陀螺帧带上这么久以内收到的 /imu/data 横滚俯仰，给融合做倾斜补偿
 
 
@@ -103,6 +109,11 @@ class LineNode(Node):
         # 每个控制周期一条控制记录（作业时才发），作业记录存下来事后分析，见 control_trace
         self.pub_trace = self.create_publisher(String, '/line/trace', 50)
         self.create_subscription(String, '/gnss/raw', self.on_gnss, 50)
+        # 全站仪模式：开始作业检查要看全站仪状态（锁定、设站）和最近一个点多久以前
+        self._ts_status = None      # (收到时刻, /gnss/status dict)
+        self._ts_fix_at = None      # 最近一个全站仪定位点的收到时刻（本机单调时钟）
+        if rules.POSITION_SOURCE == 'total_station':
+            self.create_subscription(String, '/gnss/status', self.on_gnss_status, 2)
         self.create_subscription(Imu, '/imu', self.on_imu, 20)
         self.create_subscription(Imu, '/imu/data', self.on_attitude, 10)
         self.create_subscription(String,'/imu/status',self.on_imu_status,1)
@@ -133,9 +144,38 @@ class LineNode(Node):
 
     def on_gnss(self, msg):
         try:
-            self.mission.on_gnss(json.loads(msg.data))
+            m = json.loads(msg.data)
+            self.mission.on_gnss(m)
+            if m.get('source') == 'TOTAL_STATION' and m.get('kind') == 'fix':
+                self._ts_fix_at = float(m['t_rx'])
         except (ValueError, TypeError, KeyError) as exc:
             self.get_logger().warn('坏的 GNSS 消息：%s' % exc)
+
+    def on_gnss_status(self, msg):
+        try:
+            d = json.loads(msg.data)
+        except (TypeError, ValueError):
+            return
+        if isinstance(d, dict):
+            self._ts_status = (self.clock(), d)
+
+    def ts_start_problem(self, cmd, now):
+        """全站仪模式开始作业前检查（只挡 TS_GATED_COMMANDS）：不能开始返回原因（App 原样显示），能开始 None。
+        原因由全站仪节点按 ln160 状态算好（total_station.start_problem），这里再按收到的最近一个点补一次「数据超过 2 s」。"""
+        if rules.POSITION_SOURCE != 'total_station' or cmd.get('cmd') not in TS_GATED_COMMANDS:
+            return None
+        if self._ts_status is None or now - self._ts_status[0] > TS_STATUS_MAX_AGE_S:
+            return '全站仪定位节点没有状态，不能开始作业'
+        ts = self._ts_status[1].get('total_station') or {}
+        problem = ts.get('start_problem')
+        if problem:
+            return problem
+        age = None if self._ts_fix_at is None else now - self._ts_fix_at
+        if age is None:
+            return '还没收到全站仪定位点，不能开始作业'
+        if age > rules.TS_START_MAX_AGE_S:
+            return '全站仪数据 %.1f s 没更新（超过 %.0f s 不能开始）' % (age, rules.TS_START_MAX_AGE_S)
+        return None
 
     def msg_time(self, msg):
         """消息头时间戳（底盘驱动读到数据时打的 ROS 时间）换算到本机单调时钟，去掉 DDS 传输和排队的延迟。
@@ -337,7 +377,8 @@ class LineNode(Node):
         elif self.attitude_controls.calibrating:
             ok, message = False, '正在执行 IMU 旋转标定，请等待完成或先停止'
         else:
-            ok, message = self.mission.command(cmd, self.clock())
+            problem = self.ts_start_problem(cmd, self.clock())
+            ok, message = (False, problem) if problem else self.mission.command(cmd, self.clock())
         self.last_result = dict(ok=ok, message=message, id=cmd.get('id'), cmd=cmd.get('cmd'))
         self.publish_status()
 

@@ -160,6 +160,20 @@ TS_SERIAL_PORT = '/dev/rfcomm0'
 TS_BAUD = 115200
 # 这么久没收到一个能用的点就断开重连（蓝牙断了、全站仪重启）
 TS_RECONNECT_S = 3.0
+# 全站仪的点从哪来（2026-12-01，Topcon LN-160 只出角度和距离、要先发指令才出数，仪器同时只认一个蓝牙连接）：
+# 'ln160'：不自己开蓝牙，订阅 ln160 节点（rk3588-perception@ln160，它管 LN 协议和 App 控制）按设站换算好的场地点
+#          /ln160/site_point（东、北、高）；TS_AXES、TS_BT_*、TS_SERIAL_PORT、TS_BAUD、TS_RECONNECT_S 不用。
+# 'text'：原来的路子，自己开蓝牙 / 串口读一行一行的「北, 东, 高」文本，留给直接出坐标的别的型号
+TS_INPUT = 'ln160'
+# LN-160 水平角增大方向（俯视）：True 顺时针（同 LaserLevelControl StationSetup.locate 的假设）、False 逆时针。
+# 没在真机上核对过（手册只说 RSSPD 正数是「角度增大方向」）。方向反了整个坐标系是镜像：足球场照样画得出来，
+# 但车往左转全站仪轨迹往右拐，和 IMU 航向对不上，融合会出错。核对方法见 docs/LN160.md「水平角方向核对」
+TS_LN160_HZ_CLOCKWISE = True
+# 哪些读数质量能出定位点（ln160.mfild_quality 的值）。用户 12-01 定 valid / averaging；
+# LaserLevelControl 施工控制只用 valid（averaging 只给仪表显示），要照它就改成 ('valid',)
+TS_LN160_QUALITIES = ('valid', 'averaging')
+# 全站仪模式开始作业前：最近一个定位点超过这么久就不能开始（用户 12-01「数据超过 2 s 没更新」）
+TS_START_MAX_AGE_S = 2.0
 # 卫星可信时控制用的车头直接对齐双天线：车停着、不在喷、或差超过这么多（10-10）
 OUTPUT_SNAP_DEG = 2.0
 # 测向变浮点但主、副天线都固定：航向不确定度放宽到这么多照样走（09-27「测向变浮点不能停，靠 IMU 维持」）。

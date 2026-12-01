@@ -1,0 +1,632 @@
+"""LN-160 接成车的定位来源（2026-12-01）：仪器读数 → 场地坐标、A/B 设站、质量门槛、坐标系失效、
+ln160 节点 → 全站仪定位节点 → 走直线节点的转发和开始作业检查、App 指令和遥测。
+
+用户定的：仪器即原点（不用设站就能采门柱建场）、A/B 设站照搬 LaserLevelControl、失效规则照搬但蓝牙断了再连上
+继续用不作废、只有 valid / averaging 出点、没设站 / 没锁定 / 数据超过 2 s 不能开始作业。
+蓝牙用假的（socketpair 当 RFCOMM），不碰真硬件。
+"""
+import json
+import math
+import random
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / 'radar_system'), str(ROOT / 'tests'), str(ROOT)]
+
+import ros_stubs  # noqa: E402
+
+ros_stubs.install()
+
+import app_link  # noqa: E402
+import ln160  # noqa: E402
+import ln160_node  # noqa: E402
+import ln160_station as st  # noqa: E402
+import total_station as ts  # noqa: E402
+import user_rules as rules  # noqa: E402
+from test_ln160 import Clock, FakeBluez, frame  # noqa: E402
+
+
+def mfild(distance=12.0, v=0.25, h=0.0, tracking=2, rotation=0, tilt=1, leveling=0, average=0, v_status=0):
+    """一帧 MFILD 的 dict（同 ln160.parse_mfild 的结果，质量按它的判定算）。"""
+    fields = ['%.4f' % distance if distance is not None else '', '%.8f' % v, '%.8f' % h,
+              '2', str(tracking), str(rotation), str(tilt), str(leveling), str(average), str(v_status)]
+    return ln160.parse_mfild(fields)
+
+
+def mfild_frame(distance, v, h, tracking=2, tilt=1, leveling=0):
+    return frame('@MFILD,%.4f,%.8f,%.8f,2,%d,0,%d,%d,0,0,' % (distance, v, h, tracking, tilt, leveling))
+
+
+def observe(station, point, clockwise=True):
+    """场地里的棱镜中心 → 这台仪器（设站 station）读到的 (斜距, 天顶角圈, 水平角圈)，用来造已知几何的读数。"""
+    de, dn, dz = point[0] - station.east, point[1] - station.north, point[2] - station.elevation
+    a = math.radians(station.zero_azimuth_deg)
+    co, si = math.cos(a), math.sin(a)
+    # from_instrument 的逆：场地 → 仪器系（水平角 0 当北）
+    ie, in_ = de * co - dn * si, dn * co + de * si
+    hd = math.hypot(ie, in_)
+    d = math.hypot(hd, dz)
+    v = math.atan2(hd, dz) / (2 * math.pi)
+    h = math.atan2(ie, in_) / (2 * math.pi)
+    if not clockwise:
+        h = -h
+    return d, v, h % 1.0
+
+
+class Geometry(unittest.TestCase):
+    def test_instrument_vector_known_directions(self):
+        for h, cw, want in ((0.0, True, (0, 10, 0)), (0.25, True, (10, 0, 0)), (0.5, True, (0, -10, 0)),
+                            (0.75, True, (-10, 0, 0)), (0.25, False, (-10, 0, 0)), (0.75, False, (10, 0, 0))):
+            with self.subTest(h=h, clockwise=cw):
+                got = st.instrument_vector(10.0, 0.25, h, cw)      # 天顶角 90°：水平
+                for g, w in zip(got, want):
+                    self.assertAlmostEqual(g, w, places=9)
+
+    def test_zenith_gives_height(self):
+        e, n, z = st.instrument_vector(10.0, 72.0 / 360.0, 0.0)
+        self.assertAlmostEqual(z, 10.0 * math.cos(math.radians(72.0)), places=9)
+        self.assertAlmostEqual(n, 10.0 * math.sin(math.radians(72.0)), places=9)
+        self.assertAlmostEqual(e, 0.0, places=9)
+
+    def test_instrument_origin_is_identity(self):
+        self.assertEqual(st.INSTRUMENT_ORIGIN.locate(5.0, 0.25, 0.25), st.instrument_vector(5.0, 0.25, 0.25))
+
+    def test_station_rotates_and_translates(self):
+        s = st.Station(100.0, 200.0, 10.0, 90.0)              # 水平角 0 方向指东
+        e, n, z = s.locate(10.0, 0.25, 0.0)
+        self.assertAlmostEqual(e, 110.0, places=9)
+        self.assertAlmostEqual(n, 200.0, places=9)
+        self.assertAlmostEqual(z, 10.0, places=9)
+        e, n, _ = s.locate(10.0, 0.25, 0.25)                   # 再顺时针 90°：南
+        self.assertAlmostEqual(e, 100.0, places=9)
+        self.assertAlmostEqual(n, 190.0, places=9)
+
+    def test_station_matches_laserlevelcontrol_locate(self):
+        # LaserLevelControl StationSetup.locate：azimuth = h·2π + zero，E = e0 + hd·sin(az)，N = n0 + hd·cos(az)
+        rng = random.Random(3)
+        for _ in range(50):
+            s = st.Station(rng.uniform(-500, 500), rng.uniform(-500, 500), rng.uniform(-5, 5), rng.uniform(0, 360))
+            d, v, h = rng.uniform(1, 120), rng.uniform(0.2, 0.3), rng.random()
+            az = h * 2 * math.pi + math.radians(s.zero_azimuth_deg)
+            hd = d * math.sin(v * 2 * math.pi)
+            want = (s.east + hd * math.sin(az), s.north + hd * math.cos(az), s.elevation + d * math.cos(v * 2 * math.pi))
+            for g, w in zip(s.locate(d, v, h), want):
+                self.assertAlmostEqual(g, w, places=7)
+
+    def test_observe_helper_roundtrips(self):
+        s = st.Station(12.0, -7.0, 1.5, 233.0)
+        for cw in (True, False):
+            d, v, h = observe(s, (30.0, 40.0, 0.4), cw)
+            for g, w in zip(s.locate(d, v, h, cw), (30.0, 40.0, 0.4)):
+                self.assertAlmostEqual(g, w, places=9)
+
+    def test_bad_station_values(self):
+        for bad in ((math.nan, 0, 0, 0), (0, 0, 0, math.inf), (2e8, 0, 0, 0), (0, 0, 2e5, 0), ('1', 0, 0, 0)):
+            with self.assertRaises(ValueError):
+                st.Station(*bad)
+
+
+class Resection(unittest.TestCase):
+    TRUE = st.Station(512.30, 1288.75, 3.215, 147.25)
+    A, B, C = (500.0, 1300.0, 2.0), (540.0, 1310.0, 2.2), (520.0, 1260.0, 1.9)
+
+    def local(self, p):
+        d, v, h = observe(self.TRUE, p)
+        return st.instrument_vector(d, v, h)
+
+    def test_ab_recovers_station(self):
+        r = st.resect([self.A, self.B], [self.local(self.A), self.local(self.B)])
+        self.assertTrue(r['passed'])
+        self.assertFalse(r['has_check'])
+        self.assertIsNone(r['check_horizontal_m'])
+        s = r['station']
+        for g, w in zip((s.east, s.north, s.elevation, s.zero_azimuth_deg), (512.30, 1288.75, 3.215, 147.25)):
+            self.assertAlmostEqual(g, w, places=7)
+
+    def test_c_check_passes_and_fails(self):
+        r = st.resect([self.A, self.B, self.C], [self.local(p) for p in (self.A, self.B, self.C)])
+        self.assertTrue(r['passed'] and r['has_check'])
+        self.assertLess(r['check_horizontal_m'], 1e-6)
+        off = (self.C[0] + 0.006, self.C[1], self.C[2])        # C 已知值错 6 mm
+        r = st.resect([self.A, self.B, off], [self.local(p) for p in (self.A, self.B, self.C)])
+        self.assertEqual(r['failure'], 'check')
+        self.assertFalse(r['passed'])
+        off = (self.C[0], self.C[1], self.C[2] + 0.006)        # 高程错 6 mm
+        self.assertEqual(st.resect([self.A, self.B, off], [self.local(p) for p in (self.A, self.B, self.C)])['failure'],
+                         'check')
+
+    def test_fit_errors(self):
+        b = (self.B[0] + 0.006, self.B[1], self.B[2])          # B 已知值错 6 mm：基线差超 5 mm
+        self.assertEqual(st.resect([self.A, b], [self.local(self.A), self.local(self.B)])['failure'], 'fit')
+        b = (self.B[0], self.B[1], self.B[2] + 0.012)          # 高程差 12 mm：拟合误差 6 mm
+        self.assertEqual(st.resect([self.A, b], [self.local(self.A), self.local(self.B)])['failure'], 'fit')
+        b = (self.B[0] + 0.003, self.B[1], self.B[2])          # 3 mm 以内通过
+        self.assertTrue(st.resect([self.A, b], [self.local(self.A), self.local(self.B)])['passed'])
+
+    def test_baseline_and_invalid(self):
+        near = (self.A[0] + 0.5, self.A[1], self.A[2])
+        self.assertEqual(st.resect([self.A, near], [self.local(self.A), self.local(near)])['failure'], 'baseline')
+        c_near = (self.A[0] + 0.5, self.A[1] + 0.2, self.A[2])
+        self.assertEqual(st.resect([self.A, self.B, c_near], [self.local(p) for p in (self.A, self.B, c_near)])
+                         ['failure'], 'baseline')
+        self.assertEqual(st.resect([self.A], [self.local(self.A)])['failure'], 'invalid')
+        self.assertEqual(st.resect([self.A, (math.nan, 0, 0)], [self.local(self.A)] * 2)['failure'], 'invalid')
+
+    def test_relocated_instrument_keeps_site_coordinates(self):
+        # 仪器换位置重新架设：同一个场地点在两次设站下换算出来一样（之前画的线还对得上）
+        other = st.Station(470.0, 1330.0, 2.9, 12.0)
+        loc2 = []
+        for p in (self.A, self.B):
+            d, v, h = observe(other, p)
+            loc2.append(st.instrument_vector(d, v, h))
+        s2 = st.resect([self.A, self.B], loc2)['station']
+        goal = (531.4, 1281.2, 2.05)
+        g1 = self.TRUE.locate(*observe(self.TRUE, goal))
+        g2 = s2.locate(*observe(other, goal))
+        for a, b in zip(g1, g2):
+            self.assertAlmostEqual(a, b, places=6)
+
+
+class CaptureRules(unittest.TestCase):
+    def test_static_capture_completes(self):
+        c = st.Capture('A', 0.0)
+        for i in range(16):
+            c.add(i * 0.1, 1.0 + 0.001 * (i % 3), 2.0, 0.5)
+        self.assertEqual(c.state, 'done')
+        self.assertAlmostEqual(c.result[1], 2.0)
+        self.assertEqual(c.status(2.0)['samples'], 16)
+
+    def test_needs_ten_samples_and_1_5_s(self):
+        c = st.Capture('A', 0.0)
+        for i in range(10):
+            c.add(i * 0.1, 1.0, 2.0, 0.5)                        # 10 个但只 0.9 s
+        self.assertEqual(c.state, 'capturing')
+        c = st.Capture('A', 0.0)
+        for t in (0.0, 0.8, 1.6):
+            c.add(t, 1.0, 2.0, 0.5)                              # 1.6 s 但只 3 个
+        self.assertEqual(c.state, 'capturing')
+
+    def test_moving_prism_never_completes_and_times_out(self):
+        c = st.Capture('A', 0.0)
+        for i in range(100):
+            c.add(i * 0.1, 0.01 * i, 2.0, 0.5)                   # 每 0.1 s 走 1 cm
+        self.assertEqual(c.state, 'capturing')
+        c.tick(10.5)
+        self.assertEqual(c.state, 'failed')
+
+    def test_gap_restarts_count(self):
+        c = st.Capture('A', 0.0)
+        for i in range(8):
+            c.add(i * 0.1, 1.0, 2.0, 0.5)
+        for i in range(8):
+            c.add(2.0 + i * 0.1, 1.0, 2.0, 0.5)                 # 缺口 1.3 s：前 8 个不算
+        self.assertEqual(c.state, 'capturing')
+        self.assertEqual(c.status(3.0)['samples'], 8)
+
+
+class Manager(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = str(Path(self.tmp.name) / 'ln160_station.json')
+        self.m = st.StationManager(self.path)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_no_station_no_point(self):
+        self.assertIsNone(self.m.on_mfild(mfild(), 1.0, 1.0))
+        self.assertEqual(self.m.status(1.0)['reason'], '还没设站')
+
+    def test_instrument_origin_outputs_site_point(self):
+        ok, _ = self.m.command({'action': 'origin'}, 1.0, 1000.0)
+        self.assertTrue(ok)
+        p = self.m.on_mfild(mfild(10.0, 0.25, 0.25), 2.0, 1001.0)
+        self.assertAlmostEqual(p['east'], 10.0)
+        self.assertAlmostEqual(p['north'], 0.0)
+        self.assertEqual((p['t_mono'], p['mode'], p['quality']), (2.0, 'instrument', 'valid'))
+
+    def test_quality_gate_no_point_and_no_hold(self):
+        self.m.command({'action': 'origin'}, 1.0, 1000.0)
+        self.assertIsNotNone(self.m.on_mfild(mfild(), 2.0, 2.0))
+        for bad in (mfild(tracking=3), mfild(tracking=0), mfild(distance=None), mfild(v_status=1),
+                    mfild(distance=0.5), mfild(rotation=1, tracking=0)):
+            with self.subTest(q=bad['quality']):
+                self.assertIsNone(self.m.on_mfild(bad, 3.0, 3.0))   # 不出点，也不沿用上一点
+        self.assertTrue(self.m.valid)                               # 失锁不作废
+        self.assertIsNotNone(self.m.on_mfild(mfild(average=1), 4.0, 4.0))   # averaging 能用（用户 12-01）
+        only_valid = st.StationManager(None, qualities=('valid',))
+        only_valid.command({'action': 'origin'}, 1.0, 1.0)
+        self.assertIsNone(only_valid.on_mfild(mfild(average=1), 4.0, 4.0))
+
+    def test_instrument_error_no_point(self):
+        self.m.command({'action': 'origin'}, 1.0, 1000.0)
+        d = ln160.parse_mfild(['E200', '0.25', '0.1', '2', '2', '0', '1', '0', '0', '0'])
+        self.assertEqual(d['quality'], 'error')
+        self.assertIsNone(self.m.on_mfild(d, 2.0, 2.0))
+
+    def test_tilt_and_leveling_invalidate(self):
+        for bad, why in ((mfild(tilt=0), '仪器倾斜超出补偿范围'), (mfild(leveling=1), '仪器在整平')):
+            with self.subTest(why=why):
+                self.m.command({'action': 'origin'}, 1.0, 1000.0)
+                gen = self.m.generation
+                self.assertIsNone(self.m.on_mfild(bad, 2.0, 2.0))
+                self.assertFalse(self.m.valid)
+                self.assertEqual(self.m.reason, why)
+                self.assertGreater(self.m.generation, gen)
+                self.assertIsNone(self.m.on_mfild(mfild(), 3.0, 3.0))   # 恢复正常读数也不自动恢复
+
+    def test_reconnect_keeps_frame_and_reports_gap(self):
+        self.m.command({'action': 'origin'}, 1.0, 1000.0)
+        self.m.connected(1.0, 1000.0)
+        self.m.disconnected(10.0)
+        self.assertEqual(self.m.status(12.0)['disconnected_s'], 2.0)
+        self.m.connected(17.5, 1016.5)
+        self.assertTrue(self.m.valid)                                # 用户 12-01：断了再连上继续用
+        self.assertEqual(self.m.gap, {'seconds': 7.5, 'at': 1016.5, 'kind': 'bluetooth'})
+        self.assertIsNotNone(self.m.on_mfild(mfild(), 18.0, 1017.0))
+
+    def test_operator_events_invalidate(self):
+        for kind in ('leveling', 'settings', 'stop_tracking', 'disconnect'):
+            with self.subTest(kind=kind):
+                self.m.command({'action': 'origin'}, 1.0, 1000.0)
+                self.assertTrue(self.m.operator_event(kind))
+                self.assertFalse(self.m.valid)
+        self.assertFalse(self.m.operator_event('jog'))
+
+    def test_persists_across_restart(self):
+        self.m.command({'action': 'manual', 'east': 5.0, 'north': 6.0, 'elevation': 1.0, 'zero_azimuth_deg': 30.0},
+                       1.0, 1000.0)
+        self.m.command({'action': 'known', 'point': 'A', 'east': 1.0, 'north': 2.0, 'z': 0.0, 'prism_height': 1.0},
+                       1.0, 1000.0)
+        again = st.StationManager(self.path)
+        self.assertEqual((again.mode, again.valid), ('manual', True))
+        self.assertEqual(again.station, st.Station(5.0, 6.0, 1.0, 30.0))
+        self.assertEqual(again.gap['kind'], 'restart')               # 车端重启期间仪器状态未知：如实提示
+        self.assertEqual(again.known['A']['prism_height'], 1.0)
+        self.m.invalidate('仪器在整平')
+        again = st.StationManager(self.path)
+        self.assertEqual((again.valid, again.reason), (False, '仪器在整平'))
+        broken = Path(self.tmp.name) / 'broken.json'
+        broken.write_text('{"mode":"manual","station":{"east":"x"},"valid":true}', encoding='utf-8')
+        self.assertEqual(st.StationManager(str(broken)).mode, 'none')
+
+    def capture(self, name, true_station, point, t0):
+        ok, msg = self.m.command({'action': 'capture', 'point': name}, t0, t0)
+        self.assertTrue(ok, msg)
+        d, v, h = observe(true_station, point)
+        for i in range(20):
+            self.m.on_mfild(mfild(d, v, h), t0 + 0.1 * i, t0 + 0.1 * i)
+        self.assertEqual(self.m.capture.state, 'done')
+
+    def test_ab_station_flow(self):
+        true = st.Station(10.0, 20.0, 1.2, 75.0)
+        a, b = (0.0, 0.0, 0.0), (30.0, 5.0, 0.1)
+        for name, p in (('A', a), ('B', b)):
+            ok, _ = self.m.command({'action': 'known', 'point': name, 'east': p[0], 'north': p[1], 'z': p[2] - 1.0,
+                                    'prism_height': 1.0}, 0.0, 0.0)
+            self.assertTrue(ok)
+        self.assertEqual(self.m.command({'action': 'apply'}, 0.0, 0.0), (False, '先采集 A、B 两个控制点'))
+        self.assertFalse(self.m.command({'action': 'capture', 'point': 'C'}, 0.0, 0.0)[0])   # C 没填已知值
+        self.capture('A', true, a, 1.0)
+        self.capture('B', true, b, 5.0)
+        sol = self.m.status(9.0)['solution']
+        self.assertTrue(sol['passed'])
+        self.assertLess(sol['baseline_mm'], 0.01)
+        ok, msg = self.m.command({'action': 'apply'}, 9.0, 9.0)
+        self.assertTrue(ok, msg)
+        self.assertIn('没有 C 点独立检核', msg)
+        self.assertEqual(self.m.mode, 'resection')
+        p = self.m.on_mfild(mfild(*observe(true, (12.0, 30.0, 0.5))), 10.0, 10.0)
+        # 读数按仪器输出的位数取整（斜距 0.1 mm），差在 0.1 mm 以内
+        self.assertAlmostEqual(p['east'], 12.0, places=4)
+        self.assertAlmostEqual(p['north'], 30.0, places=4)
+        self.assertAlmostEqual(p['z'], 0.5, places=4)
+
+    def test_bad_c_blocks_apply_and_known_edit_drops_observation(self):
+        true = st.Station(0.0, 0.0, 0.0, 0.0)
+        pts = {'A': (0.0, 10.0, 0.0), 'B': (10.0, 0.0, 0.0), 'C': (-8.0, -6.0, 0.0)}
+        for name, p in pts.items():
+            self.m.command({'action': 'known', 'point': name, 'east': p[0] + (0.01 if name == 'C' else 0.0),
+                            'north': p[1], 'z': p[2], 'prism_height': 0.0}, 0.0, 0.0)
+        for i, (name, p) in enumerate(pts.items()):
+            self.capture(name, true, p, 1.0 + 4 * i)
+        self.assertEqual(self.m.status(20.0)['solution']['failure'], 'check')
+        ok, msg = self.m.command({'action': 'apply'}, 20.0, 20.0)
+        self.assertFalse(ok)
+        self.assertIn('C 点检核', msg)
+        # 改 C 的已知值：C 的旧采集作废，只剩 A/B，可以应用（无检核）
+        self.m.command({'action': 'known', 'point': 'C', 'east': -8.0, 'north': -6.0, 'z': 0.0, 'prism_height': 0.0},
+                       21.0, 21.0)
+        self.assertNotIn('C', self.m.observed)
+        self.assertTrue(self.m.command({'action': 'apply'}, 21.0, 21.0)[0])
+
+    def test_disconnect_drops_observations_and_capture(self):
+        self.m.command({'action': 'known', 'point': 'A', 'east': 0, 'north': 0, 'z': 0, 'prism_height': 0}, 0, 0)
+        self.m.command({'action': 'capture', 'point': 'A'}, 0.0, 0.0)
+        self.m.disconnected(0.5)
+        self.assertEqual(self.m.capture.state, 'failed')
+        self.assertFalse(self.m.command({'action': 'capture', 'point': 'A'}, 1.0, 1.0, connected=False)[0])
+
+    def test_bad_commands(self):
+        for bad in ({'action': 'fly'}, {'action': 'known', 'point': 'D'},
+                    {'action': 'known', 'point': 'A', 'east': 'x', 'north': 0, 'z': 0, 'prism_height': 0},
+                    {'action': 'manual', 'east': 0, 'north': 0, 'elevation': 0, 'zero_azimuth_deg': math.nan}):
+            with self.subTest(bad=bad):
+                self.assertFalse(self.m.command(bad, 0.0, 0.0)[0])
+
+    def test_hz_direction_switch(self):
+        ccw = st.StationManager(None, clockwise=False)
+        ccw.command({'action': 'origin'}, 0.0, 0.0)
+        p = ccw.on_mfild(mfild(10.0, 0.25, 0.25), 1.0, 1.0)
+        self.assertAlmostEqual(p['east'], -10.0)                    # 逆时针：水平角 90° 在西
+
+
+class WorkerForwarding(unittest.TestCase):
+    """ln160 节点（蓝牙线程）：MFILD → 场地点队列；App 设站指令；操作员动作作废；重连不作废。"""
+
+    def setUp(self):
+        import socket
+        self.tmp = tempfile.TemporaryDirectory()
+        self.bluez = FakeBluez(paired=True)
+        self.peers = []
+
+        def open_rfcomm(addr, ch):
+            car, inst = socket.socketpair()
+            car.setblocking(False)
+            self.peers.append(inst)
+            return car
+
+        self.clock = Clock()
+        self.worker = ln160_node.Ln160Worker(state_path=str(Path(self.tmp.name) / 'ln160.json'),
+                                             bluez_factory=lambda: self.bluez, open_rfcomm=open_rfcomm,
+                                             sdp_channel=lambda a: 1, clock=self.clock, wall=self.clock)
+
+    def tearDown(self):
+        self.worker.stop()
+        for p in self.peers:
+            p.close()
+        self.tmp.cleanup()
+
+    def steps(self, n=3):
+        for _ in range(n):
+            self.worker.step()
+
+    def connect(self):
+        self.worker.command({'op': 'connect', 'address': 'BC:FF:AC:01:6A:B6', 'name': 'LN-160'})
+        self.steps(2)
+        self.assertEqual(self.worker.state, 'connected')
+        return self.peers[-1]
+
+    def drain(self):
+        out = []
+        while not self.worker.site_points.empty():
+            out.append(self.worker.site_points.get_nowait())
+        return out
+
+    def test_station_path_next_to_state(self):
+        self.assertEqual(self.worker.station.path, str(Path(self.tmp.name) / 'ln160_station.json'))
+
+    def test_points_only_after_station_and_only_valid(self):
+        inst = self.connect()
+        inst.sendall(mfild_frame(10.0, 0.25, 0.25))
+        self.steps()
+        self.assertEqual(self.drain(), [])                            # 没设站：不出点
+        self.worker.command({'op': 'station', 'action': 'origin', 'id': 'o1'})
+        self.steps(1)
+        self.assertTrue(any(r.get('id') == 'o1' and r['ok'] for r in self.worker.results))
+        self.clock.t += 0.05
+        inst.sendall(mfild_frame(10.0, 0.25, 0.25) + mfild_frame(10.0, 0.25, 0.0, tracking=3))
+        self.steps()
+        pts = self.drain()
+        self.assertEqual(len(pts), 1)                                 # 失锁那帧不出
+        self.assertAlmostEqual(pts[0]['east'], 10.0, places=6)
+        self.assertEqual(pts[0]['t_mono'], self.clock.t)              # 本机单调时钟收到时刻
+        self.worker._publish_snapshot()
+        snap = self.worker.status()
+        self.assertEqual((snap['station']['mode'], snap['station']['valid']), ('instrument', True))
+
+    def test_operator_leveling_invalidates_and_reports(self):
+        self.connect()
+        self.worker.command({'op': 'station', 'action': 'origin'})
+        self.worker.command({'op': 'send', 'cmd': 'LSLON', 'params': []})
+        self.steps(1)
+        self.assertFalse(self.worker.station.valid)
+        self.assertTrue(any(r['cmd'] == 'station' and '作废' in r['message'] for r in self.worker.results))
+
+    def test_stop_tracking_settings_and_disconnect_invalidate(self):
+        for msg in ({'op': 'send', 'cmd': 'SMOTR', 'params': []},
+                    {'op': 'settings', 'settings': {'buzzer': 1, 'power_off': 4, 'prism_type': 1, 'diameter': 34,
+                                                    'constant': -7, 'temperature': 15, 'pressure': 1013}},
+                    {'op': 'disconnect'}):
+            with self.subTest(op=msg['op']):
+                if self.worker.session is None:
+                    self.connect()
+                self.worker.command({'op': 'station', 'action': 'origin'})
+                self.worker.command(msg)
+                self.steps(1)
+                self.assertFalse(self.worker.station.valid)
+
+    def test_bluetooth_drop_keeps_frame(self):
+        inst = self.connect()
+        self.worker.command({'op': 'station', 'action': 'origin'})
+        self.steps(1)
+        inst.close()
+        self.steps()
+        self.assertEqual(self.worker.state, 'waiting')
+        self.clock.t += 4.0
+        self.steps(2)
+        self.assertEqual(self.worker.state, 'connected')
+        self.assertTrue(self.worker.station.valid)                    # 用户 12-01：不作废
+        self.assertEqual(self.worker.station.gap['kind'], 'bluetooth')
+        self.assertGreaterEqual(self.worker.station.gap['seconds'], 4.0)
+        self.peers[-1].sendall(mfild_frame(5.0, 0.25, 0.0))
+        self.steps()
+        self.assertEqual(len(self.drain()), 1)
+
+
+class TotalStationLn160Input(unittest.TestCase):
+    """全站仪定位节点（TS_INPUT = 'ln160'）：不开蓝牙，订阅 ln160 的场地点和状态。"""
+
+    def node(self, now=100.0, wall=5000.0):
+        import total_station_node
+        self.now = now
+        return total_station_node.TotalStationNode(clock=lambda: self.now, input_kind='ln160', wall=lambda: wall)
+
+    @staticmethod
+    def ln_status(wall=5000.0, quality='valid', valid=True, mode='instrument', state='connected'):
+        return NS(data=json.dumps({'t': wall, 'state': state, 'hz': 20.0, 'error': None,
+                                   'mfild': {'quality': quality, 'quality_text': '有效', 'age_s': 0.05},
+                                   'station': {'mode': mode, 'mode_text': '仪器即原点', 'valid': valid,
+                                               'reason': None if valid else '仪器在整平', 'generation': 3,
+                                               'gap': None, 'hz_clockwise': True}}))
+
+    def test_no_bluetooth_and_subscribes(self):
+        n = self.node()
+        self.assertIsNone(n.link)
+        self.assertIsNone(n.reader)
+        topics = [t for t, _ in n.subscriptions_]
+        self.assertIn('/ln160/site_point', topics)
+        self.assertIn('/ln160/status', topics)
+
+    def test_site_point_becomes_gnss_fix(self):
+        n = self.node()
+        sent = n.on_site_point(NS(data=json.dumps({'t_mono': 99.95, 'east': 3.0, 'north': 4.0, 'z': 0.8,
+                                                   'quality': 'valid', 'mode': 'instrument', 'generation': 3})))
+        self.assertEqual(sent, 1)
+        m = json.loads(n.publishers_['/gnss/raw'].sent[-1].data)
+        self.assertEqual((m['kind'], m['source'], m['antenna_mode']), ('fix', 'TOTAL_STATION', 'single'))
+        self.assertAlmostEqual(m['t'], 99.95 - rules.TS_LATENCY_S)
+        self.assertEqual(m['t_rx'], 99.95)
+        self.assertEqual(m['ln160']['generation'], 3)
+        frame_ = ts.TotalStationStream().frame
+        lat, lon = frame_.geodetic(3.0, 4.0)
+        self.assertAlmostEqual(m['lat'], lat, places=12)
+        self.assertAlmostEqual(m['lon'], lon, places=12)
+        # 融合换回本地坐标是原样（东 3、北 4）
+        import gnss_fusion as gf
+        e, nn = gf._Frame(rules.TS_ORIGIN_LAT, rules.TS_ORIGIN_LON, rules.TS_ORIGIN_HEIGHT_M).local(m['lat'], m['lon'])[:2]
+        self.assertAlmostEqual(e, 3.0, places=6)
+        self.assertAlmostEqual(nn, 4.0, places=6)
+
+    def test_stale_or_bad_site_points_dropped(self):
+        n = self.node()
+        for data in ('x', json.dumps({'t_mono': 98.0, 'east': 1, 'north': 1, 'z': 0}),
+                     json.dumps({'t_mono': 99.9, 'east': 'NaN', 'north': 1, 'z': 0}),
+                     json.dumps({'t_mono': 99.9, 'north': 1, 'z': 0})):
+            self.assertEqual(n.on_site_point(NS(data=data)), 0)
+        self.assertEqual(n.site_rejected, 4)
+        self.assertEqual(n.publishers_['/gnss/raw'].sent, [])
+
+    def test_status_carries_lock_station_and_start_problem(self):
+        n = self.node()
+        s = n.status()
+        self.assertEqual(s['total_station']['start_problem'], '全站仪节点（ln160）没运行，收不到全站仪状态')
+        n.on_ln160_status(self.ln_status())
+        self.assertEqual(n.status()['total_station']['start_problem'], '还没收到全站仪定位点')
+        n.on_site_point(NS(data=json.dumps({'t_mono': 99.95, 'east': 3.0, 'north': 4.0, 'z': 0.8})))
+        s = n.status()
+        self.assertIsNone(s['total_station']['start_problem'])
+        self.assertTrue(s['total_station']['connected'])
+        self.assertEqual(s['total_station']['ln160']['station']['mode'], 'instrument')
+        self.now = 102.5
+        self.assertIn('没更新', n.status()['total_station']['start_problem'])
+
+    def test_text_input_still_available(self):
+        import total_station_node
+        n = total_station_node.TotalStationNode(link=mock.Mock(kind='serial', name='/dev/x'), clock=lambda: 1.0,
+                                                start=False, input_kind='text')
+        self.assertEqual(n.handle(b'1,2,3\n', 1.0), 1)
+        self.assertEqual(n.status(1.0)['total_station']['input'], 'text')
+        with self.assertRaises(ValueError):
+            total_station_node.TotalStationNode(input_kind='serial', start=False)
+
+
+class StartProblem(unittest.TestCase):
+    def summary(self, **kw):
+        base = {'state': 'connected', 'error': None, 'status_age_s': 0.2, 'quality': 'valid',
+                'station': {'mode': 'instrument', 'valid': True, 'reason': None}}
+        base.update(kw)
+        return base
+
+    def test_reasons(self):
+        p = ts.start_problem
+        self.assertIsNone(p(self.summary(), 0.1, 2.0))
+        self.assertIn('没运行', p(None, 0.1, 2.0))
+        self.assertIn('没更新', p(self.summary(status_age_s=3.0), 0.1, 2.0))
+        self.assertEqual(p(self.summary(state='waiting', error='全站仪没开机或不在蓝牙范围内'), 0.1, 2.0),
+                         '全站仪没连上：全站仪没开机或不在蓝牙范围内')
+        self.assertIn('还没设站', p(self.summary(station={'mode': 'none', 'valid': False}), 0.1, 2.0))
+        self.assertIn('坐标系已失效（仪器在整平）',
+                      p(self.summary(station={'mode': 'instrument', 'valid': False, 'reason': '仪器在整平'}), 0.1, 2.0))
+        self.assertEqual(p(self.summary(quality='tracking_lost'), 0.1, 2.0), '没锁定棱镜：棱镜失锁（仪器在搜索）')
+        self.assertEqual(p(self.summary(), 2.4, 2.0), '全站仪数据 2.4 s 没更新（超过 2 s 不能开始）')
+        self.assertEqual(p(self.summary(), None, 2.0), '还没收到全站仪定位点')
+        self.assertIsNone(p(self.summary(quality='averaging'), 0.1, 2.0))
+        self.assertIn('没锁定棱镜', p(self.summary(quality='averaging'), 0.1, 2.0, good=('valid',)))
+
+
+class LineNodeGate(unittest.TestCase):
+    """走直线节点：全站仪模式下会让车动的指令先过开始作业检查。"""
+
+    def gate(self, status, fix_at, cmd='route_start', now=50.0):
+        import line_node
+        fake = NS(_ts_status=status, _ts_fix_at=fix_at)
+        return line_node.LineNode.ts_start_problem(fake, {'cmd': cmd}, now)
+
+    def test_gate(self):
+        good = (49.8, {'total_station': {'start_problem': None}})
+        with mock.patch.object(rules, 'POSITION_SOURCE', 'total_station'):
+            self.assertIsNone(self.gate(good, 49.9))
+            self.assertIn('没有状态', self.gate(None, 49.9))
+            self.assertIn('没有状态', self.gate((40.0, good[1]), 49.9))
+            self.assertEqual(self.gate((49.8, {'total_station': {'start_problem': '还没设站：…'}}), 49.9), '还没设站：…')
+            self.assertIn('2.5 s 没更新', self.gate(good, 47.5))
+            self.assertIn('还没收到', self.gate(good, None))
+            for cmd in ('stop', 'route_pause', 'route_end', 'route_set', 'route_preview'):
+                self.assertIsNone(self.gate(None, None, cmd=cmd))      # 停车类不挡
+            for cmd in ('route_orient', 'route_field_start', 'route_resume', 'route_rework', 'route_start_current'):
+                self.assertIsNotNone(self.gate(None, None, cmd=cmd))
+        self.assertIsNone(self.gate(None, None))                       # 卫星模式不管
+
+
+class AppLink(unittest.TestCase):
+    def test_station_command_parse(self):
+        cmd = app_link.parse_command(json.dumps({'type': 'ln160', 'op': 'station', 'action': 'known', 'point': 'A',
+                                                 'east': 1, 'north': 2.5, 'z': 0, 'prism_height': 1.2, 'id': 'k'}))
+        self.assertEqual(cmd, {'type': 'ln160', 'id': 'k', 'op': 'station', 'action': 'known', 'point': 'A',
+                               'east': 1.0, 'north': 2.5, 'z': 0.0, 'prism_height': 1.2})
+        self.assertEqual(app_link.parse_command(json.dumps({'type': 'ln160', 'op': 'station', 'action': 'origin'}))
+                         ['action'], 'origin')
+        for bad in ({'action': 'fly'}, {'action': 'capture', 'point': 'Z'},
+                    {'action': 'manual', 'east': 1, 'north': 1, 'elevation': 0},
+                    {'action': 'known', 'point': 'A', 'east': True, 'north': 1, 'z': 0, 'prism_height': 0}):
+            with self.assertRaises(app_link.CommandError, msg=bad):
+                app_link.parse_command(json.dumps(dict(bad, type='ln160', op='station')))
+
+    def test_rtk_telemetry_total_station(self):
+        g = {'_rx_monotonic': 9.5, 'source': 'total_station', 'rtk': 'FIXED', 'sats': 0,
+             'total_station': {'input': 'ln160', 'connected': True, 'rate_hz': 19.96, 'age_s': 0.04,
+                               'start_problem': None, 'latency_s': 0.1,
+                               'ln160': {'hz': 20.0, 'quality': 'valid', 'quality_text': '有效',
+                                         'station': {'mode': 'instrument', 'mode_text': '仪器即原点', 'valid': True,
+                                                     'reason': None, 'gap': {'seconds': 3.0, 'kind': 'bluetooth'}}}}}
+        r = app_link.rtk_telemetry(g, 10.0)
+        self.assertEqual(r['position_source'], 'total_station')
+        t = r['total_station']
+        self.assertEqual((t['locked'], t['rate_hz'], t['station']['mode']), (True, 20.0, 'instrument'))
+        self.assertEqual(t['station']['gap']['seconds'], 3.0)
+        r = app_link.rtk_telemetry({'_rx_monotonic': 9.5, 'rtk': 'FIXED'}, 10.0)
+        self.assertEqual((r['position_source'], r['total_station']), ('gnss', None))
+
+    def test_ln160_telemetry_carries_station(self):
+        out = app_link.ln160_telemetry({'_rx_monotonic': 9.0, 'state': 'connected', 'station': {'mode': 'none'}}, 10.0)
+        self.assertEqual(out['station'], {'mode': 'none'})
+
+
+if __name__ == '__main__':
+    unittest.main()

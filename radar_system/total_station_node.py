@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """全站仪节点（user_rules.POSITION_SOURCE = 'total_station' 时由 rtk_node 启动入口改跑这个，部署、服务名不变）：
-经蓝牙 SPP 读全站仪测到的棱镜坐标，换成和卫星一样的定位消息发出去（total_station.TotalStationStream），
+拿到棱镜的场地坐标，换成和卫星一样的定位消息发出去（total_station.TotalStationStream），
 走直线节点（融合、作业）不用知道定位是卫星还是全站仪。
 
-    连接：user_rules.TS_BT_MAC 填了就由车主动连全站仪的 RFCOMM（通道 TS_BT_CHANNEL）；不填读串口 TS_SERIAL_PORT
+    输入（user_rules.TS_INPUT）：
+      'ln160'（默认，2026-12-01）：不开蓝牙。仪器同时只认一个蓝牙连接，由 ln160 节点连 LN-160（它管 LN 协议、
+          App 控制和设站），本节点订阅它换算好的场地点 /ln160/site_point（只在读数有效、坐标系有效时才有），
+          和它的状态 /ln160/status（连接、锁定、设站，给 App 和开始作业检查）。
+          时刻用 ln160 节点收到那一帧的本机单调时钟（同一台车，进程间一致）减 TS_LATENCY_S。
+      'text'：原来的路子。TS_BT_MAC 填了就由车主动连全站仪的 RFCOMM（通道 TS_BT_CHANNEL）；不填读串口 TS_SERIAL_PORT
           （rfcomm bind 好的 /dev/rfcomm0 或 USB 串口，TS_BAUD）。TS_RECONNECT_S 没收到能用的点就断开重连
     /gnss/raw      std_msgs/String JSON，每个棱镜点一条 kind 'fix'（字段同 um982 主天线定位，antenna_mode 'single'）；
                    时间是本机单调时钟的测量时刻（收到时刻 − TS_LATENCY_S）
     /gnss/status   std_msgs/String JSON，2 Hz：和 rtk_node 一样的顶层字段（rtk、sats、sigma_h、antennas……）给 app，
-                   另有 total_station（连接、点数、频率、最近一点坐标）
+                   另有 total_station（连接、点数、频率、最近一点坐标；ln160 输入时还有 ln160 锁定 / 设站摘要和
+                   start_problem：全站仪模式不能开始作业的原因，能开始为 null，line_node 开始作业前看它）
     /gnss/fix      sensor_msgs/NavSatFix，棱镜位置（经纬度是全站仪本地坐标反算的，见 total_station）
 不发测向（全站仪没有车头方向），车头由融合按 IMU + 棱镜轨迹定。"""
 import json
+import math
 import signal
 import socket
 import threading
@@ -28,9 +35,10 @@ from std_msgs.msg import String
 import runtime_config  # noqa: F401  服务直接运行本脚本时把仓库根目录加进 sys.path
 import user_rules as rules
 from robot_core.service_watchdog import watchdog
-from total_station import TotalStationStream, TsConfig
+from total_station import TotalStationStream, TsConfig, ln160_summary, start_problem
 
 RATE_WINDOW_S = 2.0
+SITE_POINT_MAX_AGE_S = 1.0     # ln160 节点转过来的点收到时刻离现在超过这么久（积压、时钟不对）不用
 
 
 def navsat(m, stamp):
@@ -87,12 +95,20 @@ class Link:
 
 
 class TotalStationNode(Node):
-    def __init__(self, link=None, config=None, clock=time.monotonic, start=True):
+    def __init__(self, link=None, config=None, clock=time.monotonic, start=True, input_kind=None, wall=time.time):
         super().__init__('rtk_node')            # 和卫星节点同名：app、作业记录按这个名字认定位节点
-        self.clock = clock
+        self.clock, self.wall = clock, wall
         self.config = config or TsConfig()
         self.stream = TotalStationStream(self.config)
-        self.link = link or Link(rules.TS_BT_MAC, rules.TS_BT_CHANNEL, rules.TS_SERIAL_PORT, rules.TS_BAUD)
+        self.input = input_kind or rules.TS_INPUT
+        if self.input not in ('ln160', 'text'):
+            raise ValueError("TS_INPUT 只能是 'ln160' 或 'text'")
+        self.ln160 = None                        # 最近一次 /ln160/status（dict）
+        self.site_rejected = 0
+        if self.input == 'ln160':
+            self.link = None                     # 不碰蓝牙：仪器由 ln160 节点连
+        else:
+            self.link = link or Link(rules.TS_BT_MAC, rules.TS_BT_CHANNEL, rules.TS_SERIAL_PORT, rules.TS_BAUD)
         self.lock = threading.Lock()
         self.connected = False
         self.error = None
@@ -104,6 +120,11 @@ class TotalStationNode(Node):
         self.pub_status = self.create_publisher(String, '/gnss/status', 1)
         self.pub_fix = self.create_publisher(NavSatFix, '/gnss/fix', 10)
         self.create_timer(0.5, self.publish_status)
+        if self.input == 'ln160':
+            self.create_subscription(String, '/ln160/site_point', self.on_site_point, 50)
+            self.create_subscription(String, '/ln160/status', self.on_ln160_status, 5)
+            self.reader = None
+            return
         self.reader = threading.Thread(target=self.read_loop, daemon=True)
         if start:                                # 测试里不起读线程，直接调 handle
             self.reader.start()
@@ -117,6 +138,37 @@ class TotalStationNode(Node):
         """收到一段字节：凑整行、换成定位消息发出去。返回发了几个点。"""
         with self.lock:
             messages = self.stream.feed(data, t_rx)
+        return self._publish(messages, t_rx)
+
+    def on_site_point(self, msg, now=None):
+        """ln160 节点的一个场地点（JSON）→ 定位消息。返回发了几个点（0 或 1）。
+        ln160 节点只在读数有效、坐标系有效时才发；这里再挡一次格式不对、太旧的。"""
+        now = self.clock() if now is None else now
+        try:
+            d = json.loads(msg.data)
+            e, n, z, t_rx = (float(d[k]) for k in ('east', 'north', 'z', 't_mono'))
+        except (TypeError, ValueError, KeyError):
+            self.site_rejected += 1
+            return 0
+        if not all(map(math.isfinite, (e, n, z, t_rx))) or not -0.5 <= now - t_rx <= SITE_POINT_MAX_AGE_S:
+            self.site_rejected += 1
+            return 0
+        with self.lock:
+            m = self.stream.message_en(e, n, z, t_rx)
+            m['ln160'] = {k: d.get(k) for k in ('quality', 'mode', 'generation')}
+        return self._publish([m], t_rx)
+
+    def on_ln160_status(self, msg):
+        try:
+            d = json.loads(msg.data)
+        except (TypeError, ValueError):
+            return
+        if isinstance(d, dict):
+            with self.lock:
+                self.ln160 = d
+
+    def _publish(self, messages, t_rx):
+        with self.lock:
             for m in messages:
                 self.times.append(t_rx)
                 self.last_fix = m
@@ -163,8 +215,18 @@ class TotalStationNode(Node):
             m = self.last_fix
             fresh = m is not None and now - m['t_rx'] < 1.0
             rate = round(len(self.times) / RATE_WINDOW_S, 1) if self.times and now - self.times[-1] < RATE_WINDOW_S else 0.0
-            ts.update(link=self.link.kind, device=self.link.name, connected=self.connected, connects=self.connects,
-                      error=self.error, rate_hz=rate)
+            if self.input == 'ln160':
+                summary = ln160_summary(self.ln160, self.wall())
+                age_fix = None if m is None else max(0.0, now - m['t_rx'])
+                ts.update(link='ln160', device='ln160 节点', input='ln160',
+                          connected=bool(summary and summary.get('state') == 'connected'),
+                          connects=None, error=None if summary is None else summary.get('error'), rate_hz=rate,
+                          ln160=summary, site_rejected=self.site_rejected,
+                          start_problem=start_problem(summary, age_fix, rules.TS_START_MAX_AGE_S,
+                                                      tuple(rules.TS_LN160_QUALITIES)))
+            else:
+                ts.update(link=self.link.kind, device=self.link.name, input='text', connected=self.connected,
+                          connects=self.connects, error=self.error, rate_hz=rate)
         age = None if m is None else round(max(0.0, now - m['t_rx']), 1)
         ant1 = dict(available=fresh, source='TOTAL_STATION', age_s=age, sol=m['sol'] if fresh else None,
                     fix='RTK_FIXED' if fresh else 'NONE', sats_used=None, sats_tracked=None)
@@ -184,13 +246,18 @@ class TotalStationNode(Node):
 
     def shutdown(self):
         self.running = False
-        self.link.close()
+        if self.link is not None:
+            self.link.close()
 
 
 def main():
     rclpy.init()
     node = TotalStationNode()
-    watchdog.start('ros', 'serial')
+    # ln160 输入时没有读线程，不看 'serial'（不然看门狗等不到心跳会让 systemd 重启服务）
+    if node.input == 'ln160':
+        watchdog.start('ros')
+    else:
+        watchdog.start('ros', 'serial')
     node.create_timer(0.5, lambda: watchdog.tick('ros'))
 
     def on_signal(_sig=None, _frame=None):
