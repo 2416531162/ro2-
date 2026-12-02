@@ -35,7 +35,7 @@ from std_msgs.msg import String
 import runtime_config  # noqa: F401  服务直接运行本脚本时把仓库根目录加进 sys.path
 import user_rules as rules
 from robot_core.service_watchdog import watchdog
-from total_station import TotalStationStream, TsConfig, ln160_summary, start_problem
+from total_station import JumpGate, TotalStationStream, TsConfig, ln160_summary, start_problem
 
 RATE_WINDOW_S = 2.0
 SITE_POINT_MAX_AGE_S = 1.0     # ln160 节点转过来的点收到时刻离现在超过这么久（积压、时钟不对）不用
@@ -105,6 +105,7 @@ class TotalStationNode(Node):
             raise ValueError("TS_INPUT 只能是 'ln160' 或 'text'")
         self.ln160 = None                        # 最近一次 /ln160/status（dict）
         self.site_rejected = 0
+        self.jumps = JumpGate()                  # 物理上不可能的跳变直接丢（user_rules.TS_JUMP_*）
         if self.input == 'ln160':
             self.link = None                     # 不碰蓝牙：仪器由 ln160 节点连
         else:
@@ -169,6 +170,13 @@ class TotalStationNode(Node):
 
     def _publish(self, messages, t_rx):
         with self.lock:
+            keep = []
+            for m in messages:
+                p = m.get('total_station') or {}
+                generation = (m.get('ln160') or {}).get('generation')
+                if self.jumps.accept(m['t'], p.get('east', 0.0), p.get('north', 0.0), generation):
+                    keep.append(m)
+            messages = keep
             for m in messages:
                 self.times.append(t_rx)
                 self.last_fix = m
@@ -221,12 +229,12 @@ class TotalStationNode(Node):
                 ts.update(link='ln160', device='ln160 节点', input='ln160',
                           connected=bool(summary and summary.get('state') == 'connected'),
                           connects=None, error=None if summary is None else summary.get('error'), rate_hz=rate,
-                          ln160=summary, site_rejected=self.site_rejected,
+                          ln160=summary, site_rejected=self.site_rejected, jumps=self.jumps.status(),
                           start_problem=start_problem(summary, age_fix, rules.TS_START_MAX_AGE_S,
                                                       tuple(rules.TS_LN160_QUALITIES)))
             else:
                 ts.update(link=self.link.kind, device=self.link.name, input='text', connected=self.connected,
-                          connects=self.connects, error=self.error, rate_hz=rate)
+                          connects=self.connects, error=self.error, rate_hz=rate, jumps=self.jumps.status())
         age = None if m is None else round(max(0.0, now - m['t_rx']), 1)
         ant1 = dict(available=fresh, source='TOTAL_STATION', age_s=age, sol=m['sol'] if fresh else None,
                     fix='RTK_FIXED' if fresh else 'NONE', sats_used=None, sats_tracked=None)

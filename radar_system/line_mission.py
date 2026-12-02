@@ -84,6 +84,10 @@ RTK_HOLD_S = 5.0
 RTK_NOTICE_LOST_HOLD = '卫星固定解中断，按 IMU 推算继续行驶'
 RTK_NOTICE_LOST_PAINT = '卫星固定解中断超过 %g s，已停喷，即将停车' % RTK_LOST_PAINT_STOP_S
 RTK_NOTICE_LOST = '卫星固定解中断，已停喷并原地停车，恢复后自动继续'
+# 全站仪模式（user_rules.POSITION_SOURCE = 'total_station'）同一处的说法：不说成卫星（用户：状态显示必须真实）。
+# 全站仪没点满 TS_LOST_STOP_S（2 s）就停车，不经过「停喷、即将停车」那一段
+TS_NOTICE_LOST_HOLD = '全站仪没有数据，按 IMU 推算继续行驶，满 %g s 停车' % rules.TS_LOST_STOP_S
+TS_NOTICE_LOST = '全站仪超过 %g s 没有数据，已停喷并原地停车，恢复后自动继续' % rules.TS_LOST_STOP_S
 # 上面三种是单天线 PDOP 不合格（um982.INS_MAX_PDOP，用户规则）引起的：前半句换成真实原因，不说成「固定解中断」
 SINGLE_FIX_FRESH_S = 1.5    # 最近一帧单天线定位这么久内来过，它的 PDOP 判断才算数
 PDOP_TEXT_HIGH = '单天线 PDOP %.1f（要小于 %g）'
@@ -1369,6 +1373,10 @@ class LineMission:
             text = '轮速反馈中断，卫星地速＋IMU 接管，' + ('按设定速度直行' if self._constant_straight_speed() else '已限速')
         elif not text and 'imu_hold' in reasons:
             text = 'IMU 中断，轮速＋卫星接管，' + ('按设定速度直行' if self._constant_straight_speed() else '已限速')
+        elif not text and 'rtk_fixed_timeout' in reasons and rules.POSITION_SOURCE == 'total_station':
+            text = TS_NOTICE_LOST
+        elif not text and 'rtk_hold' in reasons and rules.POSITION_SOURCE == 'total_station':
+            text = TS_NOTICE_LOST_HOLD
         elif not text and 'rtk_fixed_timeout' in reasons:
             pdop = self._pdop_text(now)
             text = PDOP_NOTICE_LOST % pdop if pdop else RTK_NOTICE_LOST
@@ -1387,7 +1395,8 @@ class LineMission:
                     else '定位降级，保持低速行驶')
         if text:
             self.message = text
-        elif self.message in (RTK_NOTICE_LOST_HOLD, RTK_NOTICE_LOST_PAINT, RTK_NOTICE_LOST, TRACKER_PAUSED_NOTICE) \
+        elif self.message in (RTK_NOTICE_LOST_HOLD, RTK_NOTICE_LOST_PAINT, RTK_NOTICE_LOST, TRACKER_PAUSED_NOTICE,
+                              TS_NOTICE_LOST_HOLD, TS_NOTICE_LOST) \
                 or self.message.startswith(RESUME_FAILED_NOTICE.split('%s')[0]) \
                 or self.message.startswith(('定位已稳定', '定位降级', '固定解更新稍慢', '轮速反馈中断', 'IMU 中断',
                                             PAINT_START_OFF_PREFIX) + PDOP_NOTICE_PREFIXES):

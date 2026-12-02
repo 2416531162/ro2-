@@ -252,7 +252,8 @@ class NodeEntry(unittest.TestCase):
         import total_station_node
         node = total_station_node.TotalStationNode(link=mock.Mock(kind='bluetooth', name='AA:BB'), clock=lambda: 10.0,
                                                    start=False)
-        self.assertEqual(node.handle(b'1.0,2.0,0.5\r\n3.0,4.0,0.5\r\n', 10.0), 2)
+        # 两点相距 2 cm（12-02 起有跳变检查：同一时刻收到、相距几米的两点会丢一个）
+        self.assertEqual(node.handle(b'1.0,2.0,0.5\r\n1.02,2.0,0.5\r\n', 10.0), 2)
         raw = node.publishers_['/gnss/raw'].sent
         self.assertEqual(len(raw), 2)
         self.assertEqual(len(node.publishers_['/gnss/fix'].sent), 2)

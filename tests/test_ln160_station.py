@@ -630,3 +630,95 @@ class AppLink(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class LostDataStops(unittest.TestCase):
+    """用户 12-02「用全站仪 2s 没数据就要停车」：作业中全站仪断点，2 s 内推算接着走，满 2 s 停喷、原地停车，
+    点恢复后自动继续；提示说全站仪，不说卫星。用 test_total_station 的直线车（车端真实融合 + 任务层）。"""
+
+    def test_stops_within_2_s_and_resumes(self):
+        import line_mission
+        from test_total_station import Car, mission
+        self.assertEqual(rules.TS_LOST_STOP_S, 2.0)
+        with mock.patch.object(rules, 'POSITION_SOURCE', 'total_station'):
+            m, fusion = mission()
+            self.assertEqual(fusion.config.rtk_hold_s, 2.0)
+            car = Car(m, yaw_deg=40.0)
+            car.run(1.0)
+            c, s = math.cos(car.yaw), math.sin(car.yaw)
+            fx, fy = m.nozzle or (0.0, 0.0)
+            ox, oy = car.x + c * fx - s * fy, car.y + s * fx + c * fy
+            route = dict(kind='path', points=[[ox + d * c, oy + d * s] for d in (6.0, 40.0)], closed=False, laps=1,
+                         cruise=0.8)
+            ok, msg = m.command({'cmd': 'route_start', 'route': route}, car.t)
+            self.assertTrue(ok, msg)
+            for _ in range(600):
+                car.run(0.05)
+                if m.phase == 'RUNNING' and car.v > 0.6:
+                    break
+            self.assertGreater(car.v, 0.6)
+            feed = car.stream.feed
+            car.stream.feed = lambda data, t: []             # 全站仪断点（失锁 / 蓝牙断）
+            cut = car.t - rules.TS_LATENCY_S                 # 最后一个点的测量时刻附近
+            car.run(1.5)
+            self.assertGreater(car.v, 0.5)                   # 2 s 内推算接着走
+            self.assertEqual(m.message, line_mission.TS_NOTICE_LOST_HOLD)
+            paused_at = halted_at = None
+            for _ in range(100):
+                car.run(0.02)
+                if paused_at is None and m.tracker.st.state == 'PAUSED':
+                    paused_at = car.t                        # 下令停车（停喷、按减速度限制减到 0）
+                if car.v < 1e-3:
+                    halted_at = car.t
+                    break
+            self.assertIsNotNone(paused_at)
+            self.assertLessEqual(paused_at - cut, 2.0 + 0.11)    # 满 2 s 下令停车（控制周期 50 ms + 点间隔 0.1 s）
+            self.assertIsNotNone(halted_at)
+            self.assertLess(halted_at - paused_at, 1.0)          # 0.8 m/s 以内按减速度限制 1 s 内停住
+            job = (m.operations.status() or {}).get('job') or {}
+            self.assertIs(job.get('painting'), False)            # 已停喷
+            self.assertEqual(m.message, line_mission.TS_NOTICE_LOST)
+            self.assertNotIn('卫星', m.message)
+            car.stream.feed = feed                           # 点恢复
+            for _ in range(400):
+                car.run(0.05)
+                if car.v > 0.3:
+                    break
+            self.assertGreater(car.v, 0.3)                   # 自动继续
+
+
+class JumpRejection(unittest.TestCase):
+    """用户 12-02「给全站仪的 xy 做个滤波，不用被尖峰影响」：物理上不可能的跳变直接丢，不平均、不带延迟。"""
+
+    def test_gate(self):
+        g = ts.JumpGate(speed_mps=2.0, margin_m=0.05, slack_s=0.3)
+        self.assertTrue(g.accept(10.0, 0.0, 0.0))
+        self.assertTrue(g.accept(10.05, 0.08, 0.0))          # 1.6 m/s 正常走
+        self.assertTrue(g.accept(10.05, 0.15, 0.0))          # 同一时刻收到的下一帧（蓝牙一次收好几帧）
+        self.assertFalse(g.accept(10.10, 1.20, 0.0))         # 1 m 尖峰：丢
+        self.assertTrue(g.accept(10.15, 0.23, 0.0))          # 接着的真点照用（和上一个用了的点比）
+        self.assertFalse(g.accept(10.20, 0.23, -0.9))
+        self.assertEqual(g.status()['rejected'], 2)
+        self.assertEqual(g.status()['last_rejected_jump_m'], 0.9)
+        self.assertTrue(g.accept(10.25, 5.0, 5.0, generation=7))   # 坐标系换了：重新开始
+        # 上一个点本身是尖峰：允许的位移随时间变大，最多挡「尖峰 / 速度」秒
+        g = ts.JumpGate(speed_mps=2.0, margin_m=0.05, slack_s=0.3)
+        g.accept(0.0, 3.0, 0.0)                              # 第一个点就是 3 m 尖峰
+        ok = [t for t in (0.05 * i for i in range(1, 40)) if g.accept(t, 0.0, 0.0)]
+        self.assertLessEqual(ok[0], 3.0 / 2.0)
+
+    def test_node_drops_spike(self):
+        import total_station_node
+        now = [100.0]
+        n = total_station_node.TotalStationNode(clock=lambda: now[0], input_kind='ln160', wall=lambda: 5000.0)
+
+        def site(t, e, nn):
+            now[0] = t
+            return n.on_site_point(NS(data=json.dumps({'t_mono': t, 'east': e, 'north': nn, 'z': 0.5,
+                                                       'generation': 1})))
+        self.assertEqual(site(100.0, 1.0, 1.0), 1)
+        self.assertEqual(site(100.05, 1.04, 1.0), 1)
+        self.assertEqual(site(100.10, 2.5, 1.0), 0)           # 1.5 m 跳：丢，不发 /gnss/raw
+        self.assertEqual(site(100.15, 1.12, 1.0), 1)
+        self.assertEqual(len(n.publishers_['/gnss/raw'].sent), 3)
+        self.assertEqual(n.status()['total_station']['jumps']['rejected'], 1)
