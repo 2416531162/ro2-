@@ -198,13 +198,17 @@ class TotalStationMission(unittest.TestCase):
             m.on_wheel(car.t,0.,rate)
             car.hist.append((car.t,car.x,car.y,car.yaw))
         held=fusion.pose(car.t)
-        self.assertTrue(held.usable_for_control)
+        # 丢了 3 s，超过 TS_LOST_STOP_S（2 s）：位置不能用、车要停；车头照样由 IMU 保持
+        self.assertFalse(held.usable_for_control)
         self.assertEqual(held.yaw_source,'imu')
-        self.assertIn('rtk_hold',held.reasons)
+        self.assertIn('rtk_fixed_timeout',held.reasons)
+        self.assertNotIn('heading_uninitialized',held.reasons)
         self.assertAlmostEqual(math.degrees(held.yaw-before.yaw),30.,delta=.2)
         car.run(1.)
         locked=fusion.pose(car.t)
+        self.assertTrue(locked.usable_for_control)
         self.assertNotIn('rtk_hold',locked.reasons)
+        self.assertNotIn('rtk_fixed_timeout',locked.reasons)
         self.assertAlmostEqual(math.degrees(locked.yaw-held.yaw),0.,delta=.2)
         self.assertEqual(m.command({'cmd':'route_orient'},car.t),(True,'车头已确定'))
         self.assertEqual(m.phase,'IDLE')
@@ -280,7 +284,8 @@ class NodeEntry(unittest.TestCase):
         import total_station_node
         node = total_station_node.TotalStationNode(link=mock.Mock(kind='bluetooth', name='AA:BB'), clock=lambda: 10.0,
                                                    start=False)
-        self.assertEqual(node.handle(b'1.0,2.0,0.5\r\n3.0,4.0,0.5\r\n', 10.0), 2)
+        # 两点相距 2 cm（12-02 起有跳变检查：同一时刻收到、相距几米的两点会丢一个）
+        self.assertEqual(node.handle(b'1.0,2.0,0.5\r\n1.02,2.0,0.5\r\n', 10.0), 2)
         raw = node.publishers_['/gnss/raw'].sent
         self.assertEqual(len(raw), 2)
         self.assertEqual(len(node.publishers_['/gnss/fix'].sent), 2)

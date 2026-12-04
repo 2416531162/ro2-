@@ -104,6 +104,7 @@ class LineNode(Node):
         self.selection = selection
         self.position_source = selection.source if selection else rules.POSITION_SOURCE
         self.mission, self.clock = mission, clock
+        mission.position_source = self.position_source      # 停车提示要按实际定位模式说（全站仪不说卫星）
         self.motion = MotionClient(self, 'navigation', timeout_s=1.0)
         self.pub_status = self.create_publisher(String, '/line/status', 1)
         # 直行和定位共用当前选源；旧 CAN IMU 的原话题继续供对比记录使用。
@@ -561,9 +562,11 @@ def single_antenna_config(config):
 def total_station_config(config):
     """全站仪（user_rules.POSITION_SOURCE = 'total_station'，2026-11-29 用户「棱镜在喷嘴的上方」）：棱镜当单天线——
     同 single_antenna_config 按 IMU 航向 + 轨迹定车头，杠杆臂换成棱镜位置（user_rules.TS_PRISM_XY，喷头正上方），
-    倾斜补偿按棱镜离地高（TS_PRISM_HEIGHT_M）由融合做（全站仪测的是棱镜中心，不像单天线接收机自己补过）。"""
+    倾斜补偿按棱镜离地高（TS_PRISM_HEIGHT_M）由融合做（全站仪测的是棱镜中心，不像单天线接收机自己补过）。
+    全站仪没点只推算 TS_LOST_STOP_S（2 s），满了不可控、原地停车（用户 12-02「2s 没数据就要停车」），不用卫星的 9 s。"""
     return dataclasses.replace(single_antenna_config(config), antenna_xy=tuple(rules.TS_PRISM_XY),
-                               antenna_height_m=rules.TS_PRISM_HEIGHT_M, tilt_compensation_enabled=True)
+                               antenna_height_m=rules.TS_PRISM_HEIGHT_M, tilt_compensation_enabled=True,
+                               rtk_hold_s=rules.TS_LOST_STOP_S)
 
 
 def main():

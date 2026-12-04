@@ -203,3 +203,33 @@ def start_problem(summary, point_age_s, max_age_s, good=('valid', 'averaging'), 
     if point_age_s > max_age_s:
         return '全站仪数据 %.1f s 没更新（超过 %.0f s 不能开始）' % (point_age_s, max_age_s)
     return None
+
+
+class JumpGate:
+    """全站仪点的跳变检查（user_rules.TS_JUMP_*，用户 12-02）：和上一个用了的点比，水平位移超过
+    speed ×（测量时刻之差 + slack）+ margin 的点丢掉。坐标系换了（generation 变）重新开始。纯计算。"""
+
+    def __init__(self, speed_mps=None, margin_m=None, slack_s=None):
+        self.speed = rules.TS_JUMP_SPEED_MPS if speed_mps is None else speed_mps
+        self.margin = rules.TS_JUMP_MARGIN_M if margin_m is None else margin_m
+        self.slack = rules.TS_JUMP_SLACK_S if slack_s is None else slack_s
+        self.last = None            # (测量时刻, 东, 北, generation)
+        self.rejected = 0
+        self.last_rejected = None   # (测量时刻, 跳了多少米)
+
+    def accept(self, t, e, n, generation=None):
+        """这个点能不能用；能用就记成新的「上一个点」。"""
+        last = self.last
+        if last is not None and generation == last[3]:
+            dt = max(0.0, t - last[0])
+            jump = math.hypot(e - last[1], n - last[2])
+            if jump > self.speed * (dt + self.slack) + self.margin:
+                self.rejected += 1
+                self.last_rejected = (t, round(jump, 3))
+                return False
+        self.last = (t, e, n, generation)
+        return True
+
+    def status(self):
+        return {'rejected': self.rejected, 'speed_mps': self.speed, 'margin_m': self.margin, 'slack_s': self.slack,
+                'last_rejected_jump_m': None if self.last_rejected is None else self.last_rejected[1]}
