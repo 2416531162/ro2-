@@ -155,7 +155,7 @@ class TotalStationNode(Node):
             return 0
         with self.lock:
             m = self.stream.message_en(e, n, z, t_rx)
-            m['ln160'] = {k: d.get(k) for k in ('quality', 'mode', 'generation')}
+            m['ln160'] = {k: d.get(k) for k in ('quality', 'mode', 'generation', 'frame')}
         return self._publish([m], t_rx)
 
     def on_ln160_status(self, msg):
@@ -250,7 +250,7 @@ class TotalStationNode(Node):
             self.link.close()
 
 
-def main():
+def main(selection=None):
     rclpy.init()
     node = TotalStationNode()
     # ln160 输入时没有读线程，不看 'serial'（不然看门狗等不到心跳会让 systemd 重启服务）
@@ -258,6 +258,8 @@ def main():
         watchdog.start('ros')
     else:
         watchdog.start('ros', 'serial')
+    if selection is not None:
+        node.create_timer(0.5, selection.check)
     node.create_timer(0.5, lambda: watchdog.tick('ros'))
 
     def on_signal(_sig=None, _frame=None):

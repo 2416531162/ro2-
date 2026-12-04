@@ -294,6 +294,7 @@ class LineMission:
         self._sent_motion = deque()    # 最近已下发的速度/转速，停车预估覆盖执行延迟里的指令。
         self._soft_prev = None         # 上一拍发出的 (时刻, vx, wz)，渐停用
         self._soft_at = None           # 这一拍已经做过渐停限幅的时刻
+        self._ts_frame = None          # 全站仪定位点是哪次设站的坐标系（_station_changed）
         self.braking = False            # 任务已结束 / 已暂停但车还在按渐停减速：节点照常下发、不交还控制权
         self._imu_hold_test = None      # 手动测试只在当前运行任务中生效，不持久化。
         self._imu_hold_gnss_after = -math.inf  # 测试区间的迟到 GNSS 永远不回放。
@@ -319,6 +320,11 @@ class LineMission:
                 self._switch_antenna(mode)
             if mode == 'single' and self._antenna_configs['single'] is None:
                 return                  # 这台车没有单天线的杠杆臂：按主天线算会差 0.41 m，不用
+            frame = (m.get('ln160') or {}).get('frame')
+            if frame is not None:
+                if self._ts_frame is not None and frame != self._ts_frame:
+                    self._station_changed()
+                self._ts_frame = frame
             if mode == 'single':
                 self._pdop = (m['t'], m.get('pdop'), bool(m.get('pdop_ok', True)))
             # 单天线 PDOP 不小于 3 一律不用（用户规则，um982.INS_MAX_PDOP）：按没有解交给融合（IMU 推算维持，满 8 s 停喷、9 s 停车）
@@ -400,6 +406,23 @@ class LineMission:
         if callable(switch):
             switch(config)
         self._latency.reset(self._latency_saved.get(mode, GNSS_LATENCY_INITIAL_S))   # 换了接收机和转发路径：用这一路上次的值重估
+        self._innovation = self._jump = None
+
+    def _station_changed(self):
+        """全站仪重新设站：坐标系换了，按旧坐标系定的车头（IMU 航向角 + 偏移）和位置都不能再用，融合整个重来
+        （原点、IMU 倾斜零点留着），车头要重新定。正在作业就停下（渐停）。只丢棱镜、蓝牙断开重连、节点重启时
+        设站没变，车头照旧由 IMU 保持（用户 12-04）。"""
+        text = '全站仪重新设站，车头要重新定'
+        if self.phase == 'ORIENTING':
+            self._end_orient(text + '，已停止定车头')
+        elif self.phase != 'IDLE':
+            self.tracker.stop('station_changed')
+            self._finish(text + '，作业已停止')
+        else:
+            self.message = text
+        switch = getattr(self.fusion, 'switch_config', None)
+        if callable(switch):
+            switch(self.fusion.config)
         self._innovation = self._jump = None
 
     def _check_innovation(self, m):
@@ -1352,6 +1375,11 @@ class LineMission:
             limit = max(limit, abs(self._soft_prev[1]) - SOFT_STOP_DECEL_MPS2 * dt)
         self.tracker.speed_limit_mps = limit
         vx, wz = self.tracker.update(pose, dt)
+        if self.tracker.st.reason=='goal_post' and self.tracker.st.state=='PAUSED' and self.operations.record:
+            self.tracker.st.s=self.tracker.offsets[self.tracker.index]+self.tracker.sections[self.tracker.index].path.length
+            self.operations.pause(dict(route_rev=self.route_rev,job_id=self.operations.record['id']), now,
+                                  reason='goal_post')
+            return 0.,0.,None
         vx, wz = self._limit_decel(now, motion_mode, vx, wz, dt)
         self._check_paint_output_speed(vx)
         self.operations.update_paint_tail(now)

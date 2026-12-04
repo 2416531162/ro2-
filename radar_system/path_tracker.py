@@ -1940,8 +1940,9 @@ class PathTracker:
         error = wrap(sample_yaw-self._straight_target + max(0.0, self._imu_now-sample_t)*target_rate)
         moving = (speed >= HoldConfig.moving_ratio*cfg.cruise_mps
                   and pose.speed >= HoldConfig.moving_ratio*speed)
+        inner_target_rate = guide.paint_head_rate(target_rate, along) if self.paint_start_allowed() else target_rate
         inner_w = self._straight_core.step(self._imu_now, error, gyro, sample_t=sample_t,
-                                          moving=moving, target_rate=target_rate, dt=dt, record=False)
+                                          moving=moving, target_rate=inner_target_rate, dt=dt, record=False)
         output = legacy_w + max(self._straight_weight,self._launch_weight) * (inner_w-legacy_w)
         self._straight_raw = output
         output = max(-self.kappa_max*speed, min(self.kappa_max*speed, output))
@@ -1958,7 +1959,7 @@ class PathTracker:
             ground_a=None if self._ground is None or self._ground.median is None else round(self._ground.median, 2),
             grass_weight=round(guide.grass_weight, 4),
             sigma_lp_cm=None if self._sigma_lp is None else round(100 * self._sigma_lp, 3),
-            target_rate_deg_s=math.degrees(self._straight_target_rate), aligning=aligning, baseline_ok=baseline_ok,
+            target_rate_deg_s=math.degrees(self._straight_target_rate), inner_target_rate_deg_s=math.degrees(inner_target_rate), aligning=aligning, baseline_ok=baseline_ok,
             rtk_gate=rtk_gate, rtk_precise=rtk_precise,
             rtk_poor_slow=self._rtk_poor['on'],
             rtk_poor_cap_mps=None if self._rtk_poor['cap'] is None else round(self._rtk_poor['cap'], 3),
@@ -3380,6 +3381,8 @@ class SectionTracker:
                 st.state, st.reason = 'DONE', ''
             else:
                 self.switching, self._next, self._still, self._wait, self._turns = True, self.index + 1, 0.0, 0.0, 0
+                if getattr(sec,'pause_after',None)=='goal_post':
+                    st.state,st.reason='PAUSED','goal_post'
             st.v_cmd = 0.0
             return 0.0, 0.0
         if tr.st.state in ('ABORTED', 'PAUSED'):

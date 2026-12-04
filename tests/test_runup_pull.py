@@ -15,6 +15,33 @@ from line_cascade import ImuFirstConfig, ImuFirstGuide  # noqa: E402
 DT = .02
 
 
+class PaintHeadRate(unittest.TestCase):
+    def setUp(self):
+        self.guide = ImuFirstGuide(ImuFirstConfig(rtk_trim=False, rtk_fit=True))
+        self.guide.raw_measured = self.guide.rtk_accepted = True
+
+    def test_fast_reference_blends_in_and_out_and_keeps_sign(self):
+        for sign in (-1., 1.):
+            rate = math.radians(2.) * sign
+            for along, expected in ((-.2,2.), (0.,2.), (.25,1.5), (.5,1.), (2.,1.),
+                                    (3.75,1.5), (4.,2.), (5.,2.)):
+                self.assertAlmostEqual(self.guide.paint_head_rate(rate, along), math.radians(expected)*sign)
+            self.assertEqual(self.guide.paint_head_rate(rate/5, 2.), rate/5)
+
+    def test_confirmed_offset_and_localization_gates(self):
+        rate = math.radians(2.)
+        self.guide._position_e = -.012
+        self.assertAlmostEqual(self.guide.paint_head_rate(rate, 2.), math.radians(.5))
+        for attr, disabled in [('raw_measured', False), ('rtk_accepted', False), ('poor_sky', True)]:
+            previous = getattr(self.guide, attr)
+            setattr(self.guide, attr, disabled)
+            self.assertEqual(self.guide.paint_head_rate(rate, 2.), rate)
+            setattr(self.guide, attr, previous)
+        disabled = ImuFirstGuide(ImuFirstConfig(head_rate_window_m=0.))
+        disabled.raw_measured = disabled.rtk_accepted = True
+        self.assertEqual(disabled.paint_head_rate(rate, 2.), rate)
+
+
 class PullTo(unittest.TestCase):
     def test_estimate_moves_toward_satellite_and_fit_follows(self):
         g = ImuFirstGuide(ImuFirstConfig(rtk_trim=False, rtk_fit=True))

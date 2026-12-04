@@ -12,11 +12,13 @@ import tempfile
 import threading
 from types import SimpleNamespace as NS
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'radar_system'), str(ROOT)]
 import ln160  # noqa: E402
 import ln160_node  # noqa: E402
+import ln160_link  # noqa: E402
 import app_link  # noqa: E402
 
 
@@ -424,6 +426,38 @@ class SessionLogic(unittest.TestCase):
         s, _ = session(clock)
         s.feed(b'@MFILD,1,2,3,ZZ\r')
         self.assertEqual(s.bad_frames, 1)
+
+
+class UsbAdapterTest(unittest.TestCase):
+    def test_ud100_can_be_hci1_and_ambiguous_ids_require_explicit_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'bluetooth'
+            root.mkdir()
+            def add(name, vendor, product):
+                usb = Path(tmp) / ('usb-' + name)
+                hci = usb / 'interface' / 'bluetooth' / name
+                hci.mkdir(parents=True)
+                (usb / 'idVendor').write_text(vendor)
+                (usb / 'idProduct').write_text(product)
+                (root / name).symlink_to(hci)
+            add('hci0', '1234', '5678')
+            with self.assertRaisesRegex(ValueError, '未找到'):
+                ln160_link.ud100_adapter(root)
+            add('hci1', '0a12', '0001')
+            self.assertEqual(ln160_link.ud100_adapter(root), 'hci1')
+            add('hci2', '0a12', '0001')
+            with self.assertRaisesRegex(ValueError, '多个'):
+                ln160_link.ud100_adapter(root)
+
+    def test_sdp_and_rfcomm_use_selected_controller(self):
+        peer, local = 'BC:FF:AC:01:6A:B6', '00:11:22:33:44:55'
+        with mock.patch.object(ln160_link.shutil, 'which', return_value='sdptool'), \
+                mock.patch.object(ln160_link.subprocess, 'run', return_value=NS(stdout='Channel: 3')) as run:
+            self.assertEqual(ln160_link.sdp_channel(peer, 'hci1'), 3)
+            self.assertEqual(run.call_args.args[0], ['sdptool', '-i', 'hci1', 'search', '--bdaddr', peer, 'SP'])
+        with mock.patch.object(ln160_link, 'socket') as api:
+            sock = ln160_link.open_rfcomm(peer, 3, local)
+            sock.assert_has_calls([mock.call.bind((local, 0)), mock.call.connect((peer, 3))])
 
 
 class FakeBluez:

@@ -2,14 +2,17 @@
 import copy
 import math
 
+import field_details as details
 import route_plan as rp
-from field_planner import (Settings, parse_strokes, polygon, stroke_options,
-                           target_points, transit, speed_for, score_key, add_scores)
+from field_planner import (Settings, parse_strokes, polygon, check_field_entry,
+                           target_points, transit_limit, safe_options, score_key, add_scores)
 
 
 def encode_source(job, fusion):
     """保存原图纸的经纬度，不从重新优化的行驶路径反推图纸。"""
     source = copy.deepcopy(job)
+    for p in source.get('survey_points', []):
+        p['geo'] = fusion.to_geodetic(p.pop('x'),p.pop('y'))
     source['boundary'] = [fusion.to_geodetic(*q) for q in job['boundary']]
     for item in source['elements']:
         item['points'] = [fusion.to_geodetic(*q) for q in item.get('points', [])]
@@ -23,6 +26,8 @@ def encode_source(job, fusion):
 
 def decode_source(source, fusion):
     job = copy.deepcopy(source)
+    for p in job.get('survey_points', []):
+        if 'geo' in p:p['x'],p['y'] = fusion.to_local(*p.pop('geo'))
     job['boundary'] = [list(fusion.to_local(*q)) for q in source['boundary']]
     for item in job['elements']:
         item['points'] = [list(fusion.to_local(*q)) for q in item.get('points', [])]
@@ -110,31 +115,41 @@ def prepare(record, mission, command, car):
         raise ValueError('补画图形或边编号不存在，请重新选择')
     selected = crop(candidates[0], command.get('from_m'), command.get('to_m'))
     cfg = configuration(record, mission)
-    _, planes = polygon(job['boundary'])
-    choices = []
-    for option in stroke_options(selected, cfg, planes):
-        entry, score, _ = transit(car, option['start'], planes, cfg)
-        choices.append((score_key(add_scores(score, option['score'])), option, entry,
-                        max(score[1], option['score'][1])))
-    if not choices:
-        raise ValueError('喷头偏移或最小转弯半径不支持这段补画')
-    _, option, entry, outside = min(choices, key=lambda v: v[0])
-    entry_m = sum(s.path.length for s in entry)
-    if entry_m > rp.MAX_ENTRY_M:
-        raise ValueError('请先手动开到补画线附近，再预览接入')
-    from field_planner import transit_limit
-    for sec in entry:
-        sec.cruise_mps = transit_limit(sec, cfg)
-        sec.field_role = 'transit'
-        sec.continuous_after = cfg.turn=='arc'
-    sec = option['section']
-    sec.cruise_mps = option['speed']
-    sec.field_role = 'paint'
-    sec.paint_from_m = option.get('paint_from', 0.0)
-    sec.paint_to_m = option.get('paint_to')
-    if option.get('paint_offsets') is not None:
-        sec.paint_spans = [(sec.paint_from_m + a, sec.paint_from_m + b) for a, b in option['paint_offsets']]
-        sec.paint_dashed = True
-        sec.paint_from_m, sec.paint_to_m = sec.paint_spans[0][0], sec.paint_spans[-1][1]
-    target =[dict(direction=1, points=[list(p) for p in target_points(option)])]
-    return [sec], entry, entry_m, outside, target, selected['name']
+    outline, planes = polygon(job['boundary'])
+    check_field_entry(car,outline,planes)
+    items = details.obstacles(job,cfg)
+    pieces, gaps = details.guarded_strokes([selected],items,cfg)
+    if not pieces:raise ValueError('补画区间位于人工补线的缺口')
+    first_entry, rest, targets = [], [], []
+    pose, outside = car, 0.
+    for i, piece in enumerate(pieces):
+        choices=[]
+        for option in safe_options(piece,cfg,planes,items):
+            try:
+                entry,score,_ = details.connector(pose,option['start'],planes,cfg,items)
+            except ValueError:
+                continue
+            choices.append((score_key(add_scores(score,option['score'])),option,entry,max(score[1],option['score'][1])))
+        if not choices:raise ValueError('无法避开障碍接入所选补画区间，请调整车位或作业范围')
+        _,option,entry,peak=min(choices,key=lambda v:v[0])
+        for sec in entry:
+            sec.cruise_mps=transit_limit(sec,cfg)
+            sec.field_role='transit'
+            sec.continuous_after=cfg.turn=='arc'
+        if i==0:first_entry=entry
+        else:rest.extend(entry)
+        sec=option['section']
+        sec.cruise_mps=option['speed']
+        sec.field_role='paint'
+        sec.paint_from_m=option['paint_from']
+        sec.paint_to_m=option['paint_to']
+        if option.get('paint_offsets') is not None:
+            sec.paint_spans=[(sec.paint_from_m+a,sec.paint_from_m+b) for a,b in option['paint_offsets']]
+            sec.paint_dashed=True
+            sec.paint_from_m,sec.paint_to_m=sec.paint_spans[0][0],sec.paint_spans[-1][1]
+        if option.get('post_guard'):sec.pause_after='goal_post'
+        rest.append(sec)
+        targets.append(dict(direction=1,points=[list(p) for p in target_points(option)]))
+        pose=option['end']
+        outside=max(outside,peak)
+    return rest,first_entry,sum(s.path.length for s in first_entry),outside,targets,selected['name']

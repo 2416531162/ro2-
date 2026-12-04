@@ -361,7 +361,10 @@ class StationManager:
         e, n, z = self.station.from_instrument(de, dn, dz)
         self.points += 1
         return {'t': round(t_wall, 4), 't_mono': t_mono, 'east': e, 'north': n, 'z': z, 'quality': q,
-                'mode': self.mode, 'generation': self.generation}
+                'mode': self.mode, 'generation': self.generation,
+                # 这套坐标系是哪次设站应用的（墙钟，随设站存盘，节点重启不变）：任务层看它变了就清掉旧车头。
+                # generation 不存盘、作废也加，不能当这个用
+                'frame': self.applied_at}
 
     def tick(self, now):
         if self.capture is not None:

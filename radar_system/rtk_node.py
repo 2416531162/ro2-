@@ -25,6 +25,7 @@
 CORS 账号在 ~/rtk/ntrip.env（权限 600，由人手工创建，本节点只读、不打印密码）。没有账号文件时照常
 输出单点定位，状态里写明未配置差分。接收机的日志频率和基线配置记录见车上 ~/rtk/README.md。
 """
+import position_mode
 import argparse
 import array
 import json
@@ -491,12 +492,12 @@ class RtkNode(Node):
 
 
 def main():
-    import user_rules
-    if user_rules.POSITION_SOURCE == 'total_station':
+    selection = position_mode.current()
+    if selection.source == 'total_station':
         # 全站仪定位（user_rules.POSITION_SOURCE，2026-11-29 用户「不用卫星，用全站仪」）：rtk 服务改跑全站仪节点，
         # 部署脚本、服务名不变；卫星接收机、NTRIP 都不开
         import total_station_node
-        return total_station_node.main()
+        return total_station_node.main(selection)
     p = argparse.ArgumentParser(description='UM982 RTK 节点')
     p.add_argument('--port', default=os.environ.get('RK3588_RTK_PORT', DEFAULT_PORT))
     p.add_argument('--baud', type=int, default=921600)
@@ -518,6 +519,7 @@ def main():
     watchdog.start("ros", "serial", *(("tablet",) if node.tablet is not None else ()),
                    *(("bluetooth",) if node.bt is not None else ()), *(("can",) if node.can is not None else ()),
                    *(("tablet_usb",) if node.usb is not None else ()))
+    node.create_timer(0.5, selection.check)
     node.create_timer(0.5, lambda: watchdog.tick("ros"))
 
     def on_signal(_sig=None, _frame=None):
@@ -538,4 +540,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    position_mode.run(main)

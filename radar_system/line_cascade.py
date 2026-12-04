@@ -153,6 +153,7 @@ class ImuFirstConfig:
     target_accel_deg_s2: float = 4.0  # RTK 拟合模式的目标角加速度；及时响应，同时避免拟合点更新时突变
     # 线头段：这条直线开喷处（线头 / 弯道出口 / 暂停后继续处）后 head_m 内仍按原来的 head_k_e / head_max_bias_deg
     # （线头精度不能变差，用户规矩），再 head_blend_m 内线性过渡到上面的 k_e / max_bias_deg；不在喷（转场段、停喷后的收尾）一直按原来的
+    head_rate_window_m: float = rules.HEAD_RATE_WINDOW_M
     head_k_e: float = rules.HEAD_K_E
     head_max_bias_deg: float = rules.HEAD_MAX_BIAS_DEG
     head_m: float = rules.HEAD_M
@@ -445,7 +446,7 @@ class ImuFirstConfig:
             raise ValueError('crab_enabled 必须是 True 或 False')
         if self.boost_release_e_m > self.boost_e_m:
             raise ValueError('boost_release_e_m 不能大于 boost_e_m')
-        for name in ('deadband_m', 'paint_deadband_m', 'trust_from_m', 'fast_m', 'min_baseline_m', 'max_baseline_m', 'baseline_hold_s',
+        for name in ('head_rate_window_m', 'deadband_m', 'paint_deadband_m', 'trust_from_m', 'fast_m', 'min_baseline_m', 'max_baseline_m', 'baseline_hold_s',
                      'fit_walk_c_m', 'fit_walk_b_deg', 'fit_min_baseline_m', 'fit_max_baseline_m', 'fit_start_m',
                      'fit_start_points_m', 'head_m', 'head_blend_m'):
             value = getattr(self, name)
@@ -848,6 +849,20 @@ class ImuFirstGuide:
             if side and far >= cfg.poor_sky_exit_m - 1e-9:
                 self._leave_poor_sky('offset')
         return self.e
+
+    def paint_head_rate(self, rate, along):
+        """线头的参考角速度（rad/s）。保留目标航向和位置反馈，仅压低内环对快速参考变化的预估。"""
+        window = self.cfg.head_rate_window_m
+        if not (0.0 < along < window and self.raw_measured and self.rtk_accepted and not self.poor_sky):
+            return rate
+        # 进入与退出各用半米平滑过渡。持续同侧偏差已确认时，位置跟随正在修正横偏，
+        # 避免把这次位置更新引起的参考变化全量提前施加到车头。
+        limit = self.cfg.rate_deg_s * DEG
+        if self._position_e is not None:
+            limit *= 0.5
+        u = min(1.0, along / rules.HEAD_RATE_RAMP_M, (window - along) / rules.HEAD_RATE_RAMP_M)
+        weight = u * u * (3.0 - 2.0 * u)
+        return rate - weight * math.copysign(max(0.0, abs(rate) - limit), rate)
 
     def _follow_position(self, measured, rel, distance, nozzle):
         """可信的持续同侧偏差单独跟随位置；航向参数保留原来的慢拟合和跳点判断。

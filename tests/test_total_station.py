@@ -181,6 +181,34 @@ def orient(m, car):
 
 
 class TotalStationMission(unittest.TestCase):
+    def test_prism_relock_keeps_heading_updated_by_imu(self):
+        m, fusion = mission()
+        car = Car(m)
+        car.run(1.)
+        self.assertIn('车头已确定',orient(m,car))
+        car.run(1.)
+        before = fusion.pose(car.t)
+        # 遮挡期间没有棱镜点，IMU 与轮速仍收到向左转动的观测。
+        for _ in range(150):
+            dt,rate=.02,math.radians(10.)
+            car.t=round(car.t+dt,3)
+            car.yaw+=rate*dt
+            car.imu_yaw+=rate*dt
+            m.on_imu(car.t,rate,car.imu_yaw,roll=0.,pitch=0.)
+            m.on_wheel(car.t,0.,rate)
+            car.hist.append((car.t,car.x,car.y,car.yaw))
+        held=fusion.pose(car.t)
+        self.assertTrue(held.usable_for_control)
+        self.assertEqual(held.yaw_source,'imu')
+        self.assertIn('rtk_hold',held.reasons)
+        self.assertAlmostEqual(math.degrees(held.yaw-before.yaw),30.,delta=.2)
+        car.run(1.)
+        locked=fusion.pose(car.t)
+        self.assertNotIn('rtk_hold',locked.reasons)
+        self.assertAlmostEqual(math.degrees(locked.yaw-held.yaw),0.,delta=.2)
+        self.assertEqual(m.command({'cmd':'route_orient'},car.t),(True,'车头已确定'))
+        self.assertEqual(m.phase,'IDLE')
+
     def test_config_is_the_prism_with_tilt_compensation(self):
         dual, _ = gen5_configs()
         cfg = line_node.total_station_config(dual)

@@ -37,6 +37,7 @@ from wheel_input import WheelInput
 from attitude_controls import AttitudeControls
 from imu_sources import ImuSources
 import user_rules as rules
+import position_mode
 
 SELECT_RETRY_S = 0.5
 # 已取消的固定基线参数（天线间距改由两根天线固定解的平面实时距离核对）；旧版 fusion.json 里可能还有，读取时丢掉
@@ -98,8 +99,10 @@ def attitude_deg(x, y, z, w):
 
 
 class LineNode(Node):
-    def __init__(self, mission, clock=time.monotonic, fusion_path=None):
+    def __init__(self, mission, clock=time.monotonic, fusion_path=None, selection=None):
         super().__init__('line_node')
+        self.selection = selection
+        self.position_source = selection.source if selection else rules.POSITION_SOURCE
         self.mission, self.clock = mission, clock
         self.motion = MotionClient(self, 'navigation', timeout_s=1.0)
         self.pub_status = self.create_publisher(String, '/line/status', 1)
@@ -112,7 +115,7 @@ class LineNode(Node):
         # 全站仪模式：开始作业检查要看全站仪状态（锁定、设站）和最近一个点多久以前
         self._ts_status = None      # (收到时刻, /gnss/status dict)
         self._ts_fix_at = None      # 最近一个全站仪定位点的收到时刻（本机单调时钟）
-        if rules.POSITION_SOURCE == 'total_station':
+        if self.position_source == 'total_station':
             self.create_subscription(String, '/gnss/status', self.on_gnss_status, 2)
         self.create_subscription(Imu, '/imu', self.on_imu, 20)
         self.create_subscription(Imu, '/imu/data', self.on_attitude, 10)
@@ -145,6 +148,8 @@ class LineNode(Node):
     def on_gnss(self, msg):
         try:
             m = json.loads(msg.data)
+            if (m.get('source') == 'TOTAL_STATION') != (self.position_source == 'total_station'):
+                return
             self.mission.on_gnss(m)
             if m.get('source') == 'TOTAL_STATION' and m.get('kind') == 'fix':
                 self._ts_fix_at = float(m['t_rx'])
@@ -162,7 +167,7 @@ class LineNode(Node):
     def ts_start_problem(self, cmd, now):
         """全站仪模式开始作业前检查（只挡 TS_GATED_COMMANDS）：不能开始返回原因（App 原样显示），能开始 None。
         原因由全站仪节点按 ln160 状态算好（total_station.start_problem），这里再按收到的最近一个点补一次「数据超过 2 s」。"""
-        if rules.POSITION_SOURCE != 'total_station' or cmd.get('cmd') not in TS_GATED_COMMANDS:
+        if self.position_source != 'total_station' or cmd.get('cmd') not in TS_GATED_COMMANDS:
             return None
         if self._ts_status is None or now - self._ts_status[0] > TS_STATUS_MAX_AGE_S:
             return '全站仪定位节点没有状态，不能开始作业'
@@ -358,7 +363,18 @@ class LineNode(Node):
         except ValueError:
             self.last_result = dict(ok=False, message='指令格式错误', id=None)
             return
-        if cmd.get('cmd') == 'imu_source':
+        if cmd.get('cmd') == 'position_mode':
+            blocked = self.imu_switch_blocker()
+            if blocked:
+                ok, message = False, blocked
+            else:
+                try:
+                    if self.selection.select(cmd.get('source')):
+                        raise position_mode.ModeChanged()
+                    ok, message = True, '已使用该定位模式'
+                except (ValueError, OSError) as exc:
+                    ok, message = False, '定位模式切换失败：' + str(exc)
+        elif cmd.get('cmd') == 'imu_source':
             ok,message = self.select_imu(cmd)
         elif cmd.get('cmd') in ('tilt', 'imu_zero'):
             ok, message = self.attitude_controls.command(cmd, self.clock(),
@@ -433,6 +449,7 @@ class LineNode(Node):
         if isinstance(st.get('tilt'), dict):
             st['tilt'].update(self.attitude_controls.status(self.clock(),
                 self.motion.state if self.motion.fresh() else None, self._attitude))
+        st['position_mode'] = self.position_source
         st['motion_mode'] = self.mode()
         st['last_result'] = self.last_result
         st['attitude'] = self.attitude_status()
@@ -552,21 +569,24 @@ def total_station_config(config):
 def main():
     import gnss_fusion   # 融合模块（协作开发，接口见 docs/GNSS_FUSION.md）
     home = os.path.expanduser('~')
+    selection = position_mode.current()
+    mission_dir = selection.mission_dir
+    mission_dir.mkdir(parents=True, exist_ok=True)
     config = load_fusion_config(gnss_fusion, os.path.join(home, 'rtk', 'fusion.json'))
     single = single_antenna_config(config)
-    if rules.POSITION_SOURCE == 'total_station':
+    if selection.source == 'total_station':
         # 全站仪：融合一开始就按棱镜那套；全站仪 (0, 0) 当本地坐标原点，车的本地坐标就是全站仪坐标（total_station 模块说明）
         config = single = total_station_config(config)
     fusion = gnss_fusion.GnssFusion(config)
-    if rules.POSITION_SOURCE == 'total_station':
+    if selection.source == 'total_station':
         fusion.set_origin(rules.TS_ORIGIN_LAT, rules.TS_ORIGIN_LON, rules.TS_ORIGIN_HEIGHT_M)
     mission = LineMission(fusion, gnss_fusion, single_config=single,
-                          state_path=os.path.join(home, 'rtk', 'line_state.json'),
+                          state_path=str(mission_dir / 'line_state.json'),
                           log_dir=os.path.join(home, 'rtk', 'runs'),
-                          route_path=os.path.join(home, 'rtk', 'route.json'))
+                          route_path=str(mission_dir / 'route.json'))
     watchdog.start("ros")
     rclpy.init()
-    node = LineNode(mission, fusion_path=os.path.join(home, 'rtk', 'fusion.json'))
+    node = LineNode(mission, selection=selection, fusion_path=os.path.join(home, 'rtk', 'fusion.json'))
     node.create_timer(0.5, lambda: watchdog.tick("ros"))
 
     def on_signal(_sig=None, _frame=None):
@@ -587,4 +607,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    position_mode.run(main)

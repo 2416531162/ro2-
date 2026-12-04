@@ -886,6 +886,13 @@ class RadarHTTPHandler(http.server.BaseHTTPRequestHandler):
                         bridge_node.pub_oid_tune.publish(String(data=json.dumps(
                             {k: cmd[k] for k in ('id',) + app_link.DRIVER_TUNE_FIELDS})))
                         reply(cmd, True, 'forwarded')
+                elif kind == 'position_mode':
+                    if bridge_node is None or not configuration_allowed(snapshot_state(), time.monotonic()):
+                        reply(cmd, False, '请连接车辆，结束作业并停稳后再切换定位模式')
+                    else:
+                        bridge_node.pub_line.publish(String(data=json.dumps(
+                            {'cmd': kind, 'id': cmd['id'], 'source': cmd['source']})))
+                        reply(cmd, True, 'forwarded')
                 elif kind in ('tilt', 'imu_zero', 'imu_source'):
                     if bridge_node is None:
                         reply(cmd, False, '车辆定位服务未就绪')

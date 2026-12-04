@@ -268,6 +268,10 @@ def parse_command(text):
                 raise CommandError(name + ' 必须是有限数值或 null')
             else:
                 out[name] = float(value)
+    elif kind == 'position_mode':
+        if not out.get('id') or msg.get('source') not in ('gnss', 'total_station'):
+            raise CommandError('定位模式需要指令 id 和有效来源')
+        out['source'] = msg['source']
     elif kind == 'imu_source':
         if not out.get('id'):
             raise CommandError('IMU 切换必须带指令 id')
@@ -967,6 +971,14 @@ def build_telemetry(snap, *, now, seq):
         'rtk': rtk_telemetry(snap.get('gnss'), now),
         'line': line_telemetry(snap.get('line'), now),
     }
+    line = _fresh(snap.get('line'), now, LINE_STALE_S) or {}
+    selected = line.get('position_mode')
+    if selected in ('gnss', 'total_station'):
+        receiver = out['rtk']
+        active = selected if not receiver['stale'] and receiver['position_source'] == selected else None
+        out['position_mode'] = {'selected': selected, 'active': active}
+        if active is None:
+            out['rtk'] = {'stale': True}
     load = load_telemetry(snap.get('oid_load'), now)
     if load is not None:
         out['drive'].update(load)

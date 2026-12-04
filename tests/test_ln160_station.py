@@ -408,6 +408,16 @@ class WorkerForwarding(unittest.TestCase):
             out.append(self.worker.site_points.get_nowait())
         return out
 
+    def test_changing_instruments_requires_new_station(self):
+        self.connect()
+        self.worker.command({'op': 'station', 'action': 'origin'})
+        self.steps(1)
+        self.assertTrue(self.worker.station.valid)
+        self.worker.command({'op': 'connect', 'address': '00:11:22:33:44:55'})
+        self.steps(2)
+        self.assertFalse(self.worker.station.valid)
+        self.assertIn('更换', self.worker.station.reason)
+
     def test_station_path_next_to_state(self):
         self.assertEqual(self.worker.station.path, str(Path(self.tmp.name) / 'ln160_station.json'))
 
@@ -570,12 +580,77 @@ class StartProblem(unittest.TestCase):
         self.assertIn('没锁定棱镜', p(self.summary(quality='averaging'), 0.1, 2.0, good=('valid',)))
 
 
+class PositionModeSwitch(unittest.TestCase):
+    def test_switch_and_restart_in_both_directions(self):
+        import position_mode as pm
+        import line_node
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'position_mode.json'
+            rollback = root / 'rollback.json'
+            legacy = root / 'previous' / 'radar_system'
+            legacy.mkdir(parents=True)
+            (legacy / 'user_rules.py').write_text("POSITION_SOURCE = 'total_station'\n")
+            rollback.write_text(json.dumps({'previous': str(legacy.parent)}))
+            original = pm.Selection.load(path, rollback=rollback)
+            self.assertEqual((original.source, original.mission_dir), ('total_station', root))
+            for target in ('gnss', 'total_station'):
+                receiver = pm.Selection.load(path)
+                fake = NS(selection=receiver, imu_switch_blocker=lambda: None, publish_status=lambda: None)
+                raw = {'type': 'position_mode', 'source': target, 'id': 'switch'}
+                cmd = app_link.parse_command(json.dumps(raw))
+                with self.assertRaises(pm.ModeChanged):
+                    line_node.LineNode.on_command(fake, NS(data=json.dumps(dict(cmd, cmd=cmd['type']))))
+                with self.assertRaises(pm.ModeChanged):
+                    receiver.check()
+                applied = pm.Selection.load(path)
+                self.assertEqual(applied.source, target)
+                self.assertEqual(applied.mission_dir, root if target == 'total_station' else root / 'gnss')
+                applied.check()
+                self.assertFalse(applied.select(target))
+            self.assertEqual(pm.Selection.load(root / 'new.json', rollback=root / 'absent').source, 'gnss')
+
+    def test_rejected_switch_keeps_mode_and_replies_with_request_id(self):
+        import line_node
+        node = NS(imu_switch_blocker=lambda: '请先停车', publish_status=lambda: None)
+        line_node.LineNode.on_command(node, NS(data='{"cmd":"position_mode","source":"gnss","id":"x"}'))
+        self.assertEqual(node.last_result, dict(ok=False, id='x', cmd='position_mode', message='请先停车'))
+        for source in ('invalid', None):
+            with self.assertRaises(app_link.CommandError):
+                app_link.parse_command(json.dumps({'type': 'position_mode', 'source': source, 'id': 'x'}))
+
+    def test_old_source_never_reaches_new_fusion(self):
+        import line_node
+        for mode in ('gnss', 'total_station'):
+            mission = mock.Mock()
+            node = NS(position_source=mode, mission=mission)
+            for source in ('TOTAL_STATION', 'usb'):
+                line_node.LineNode.on_gnss(node, NS(data=json.dumps({'source':source, 'kind':'fix', 't_rx':1.0})))
+            self.assertEqual(mission.on_gnss.call_count, 1)
+            expected = 'TOTAL_STATION' if mode == 'total_station' else 'usb'
+            self.assertEqual(mission.on_gnss.call_args.args[0]['source'], expected)
+
+    def test_active_requires_fresh_matching_receiver_and_fusion(self):
+        for mode in ('gnss', 'total_station'):
+            snap = {'line': {'_rx_monotonic': 10.0, 'position_mode': mode}}
+            def report():
+                return app_link.build_telemetry(snap, now=10.0, seq=1)
+            self.assertIsNone(report()['position_mode']['active'])
+            for other in ('gnss', 'total_station'):
+                snap['gnss'] = {'_rx_monotonic': 10.0, 'source': other}
+                t = report()
+                self.assertEqual(t['position_mode']['active'], mode if other == mode else None)
+                self.assertEqual(t['rtk']['stale'], other != mode)
+            snap['line']['_rx_monotonic'] = 0.0
+            self.assertNotIn('position_mode', report())
+
+
 class LineNodeGate(unittest.TestCase):
     """走直线节点：全站仪模式下会让车动的指令先过开始作业检查。"""
 
     def gate(self, status, fix_at, cmd='route_start', now=50.0):
         import line_node
-        fake = NS(_ts_status=status, _ts_fix_at=fix_at)
+        fake = NS(_ts_status=status, _ts_fix_at=fix_at, position_source=rules.POSITION_SOURCE)
         return line_node.LineNode.ts_start_problem(fake, {'cmd': cmd}, now)
 
     def test_gate(self):
@@ -626,6 +701,85 @@ class AppLink(unittest.TestCase):
     def test_ln160_telemetry_carries_station(self):
         out = app_link.ln160_telemetry({'_rx_monotonic': 9.0, 'state': 'connected', 'station': {'mode': 'none'}}, 10.0)
         self.assertEqual(out['station'], {'mode': 'none'})
+
+
+class RestationResetsHeading(unittest.TestCase):
+    """用户 12-04：定完车头后丢棱镜不用重新定（IMU 顶住）；重新设站换了坐标系才要重新定。"""
+
+    def setup_car(self):
+        from test_total_station import Car, mission, orient
+        patch = mock.patch.object(rules, 'POSITION_SOURCE', 'total_station')
+        patch.start()
+        self.addCleanup(patch.stop)
+        m, _ = mission()
+        car = Car(m, yaw_deg=40.0)
+        self.frame = 1000.0
+        feed = car.stream.feed
+        self.lost = False
+        car.stream.feed = lambda data, t: [] if self.lost else [dict(x, ln160={'frame': self.frame})
+                                                                for x in feed(data, t)]
+        car.run(1.0)
+        orient(m, car)
+        car.run(2.0)
+        return m, car, orient
+
+    @staticmethod
+    def yaw_error(m, car):
+        d = m._fusion_pose(car.t).yaw - car.yaw
+        return abs(math.degrees(math.atan2(math.sin(d), math.cos(d))))
+
+    def test_prism_loss_keeps_heading(self):
+        m, car, _ = self.setup_car()
+        self.lost = True
+        car.run(60.0)
+        self.assertNotIn('heading_uninitialized', m._fusion_pose(car.t).reasons)
+        self.assertLess(self.yaw_error(m, car), 1.0)
+        self.lost = False
+        car.run(1.0)
+        pose = m._fusion_pose(car.t)
+        self.assertTrue(pose.usable_for_control, pose.reasons)
+        self.assertFalse(m._needs_orient({'route': {}}, car.t))
+
+    def test_new_station_needs_orient_again(self):
+        m, car, orient = self.setup_car()
+        self.frame = 2000.0
+        car.yaw += math.radians(90.0)      # 新坐标系相对旧的转了 90°，IMU 读数没变
+        car.run(1.0)
+        self.assertIn('heading_uninitialized', m._fusion_pose(car.t).reasons)
+        self.assertIn('重新设站', m.message)
+        self.assertTrue(m._needs_orient({'route': {}}, car.t))
+        orient(m, car)
+        car.run(1.0)
+        self.assertLess(self.yaw_error(m, car), 1.0)
+
+    def test_new_station_stops_running_job(self):
+        m, car, _ = self.setup_car()
+        c, s = math.cos(car.yaw), math.sin(car.yaw)
+        fx, fy = m.nozzle or (0.0, 0.0)
+        ox, oy = car.x + c * fx - s * fy, car.y + s * fx + c * fy
+        ok, msg = m.command({'cmd': 'route_start', 'route': dict(
+            kind='path', points=[[ox + d * c, oy + d * s] for d in (6.0, 40.0)], closed=False, laps=1,
+            cruise=0.8)}, car.t)
+        self.assertTrue(ok, msg)
+        for _ in range(600):
+            car.run(0.05)
+            if m.phase == 'RUNNING' and car.v > 0.6:
+                break
+        self.assertGreater(car.v, 0.6)
+        self.frame = 2000.0
+        car.run(3.0)
+        self.assertEqual(m.phase, 'IDLE')
+        self.assertLess(car.v, 1e-3)
+        self.assertIn('重新设站', m.message)
+
+    def test_frame_id_survives_node_restart(self):
+        saved = {}
+        a = st.StationManager(path='x', save=lambda p, d: saved.update(d), load=lambda p: None)
+        a.command({'action': 'origin'}, 1.0, 1234.5)
+        b = st.StationManager(path='x', save=lambda p, d: None, load=lambda p: saved)
+        frame = dict(quality='valid', distance_m=5.0, v_turns=0.25, h_turns=0.0)
+        self.assertEqual((a.on_mfild(frame, 2.0, 1235.0)['frame'], b.on_mfild(frame, 2.0, 1300.0)['frame']),
+                         (1234.5, 1234.5))
 
 
 if __name__ == '__main__':

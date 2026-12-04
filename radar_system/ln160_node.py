@@ -80,8 +80,8 @@ class Ln160Worker:
         self.adapter, self.pin, self.fixed_channel = adapter, pin, channel
         self.rate, self.average = rate, average
         self.bluez_factory = bluez_factory or (lambda: ln160_link.Bluez(adapter, pin))
-        self.open_rfcomm = open_rfcomm or ln160_link.open_rfcomm
-        self.sdp_channel = sdp_channel or ln160_link.sdp_channel
+        self.open_rfcomm = open_rfcomm or self._open_rfcomm
+        self.sdp_channel = sdp_channel or self._sdp_channel
         self.clock, self.wall = clock, wall
         self.commands = queue.Queue()
         self.frames = queue.Queue(maxsize=2000)
@@ -267,6 +267,7 @@ class Ln160Worker:
                 return self._reject(msg, str(exc))
             name = str(msg.get('name') or '')[:64]
             if self.target is None or self.target['address'] != addr:
+                self.station.invalidate('已更换全站仪，请重新设站')
                 self._drop(None, reconnect=False)
                 self.channel = None
             if self.bluez is not None and self.bluez.scanning:
@@ -350,6 +351,12 @@ class Ln160Worker:
             self._reject(msg, '不认识的全站仪操作')
 
     # ---- 连接 -------------------------------------------------------------
+    def _open_rfcomm(self, address, channel):
+        return ln160_link.open_rfcomm(address, channel, self.bluez.local_address())
+
+    def _sdp_channel(self, address):
+        return ln160_link.sdp_channel(address, self.bluez.adapter)
+
     def _connect(self):
         addr = self.target['address']
         try:
@@ -500,7 +507,7 @@ class Ln160Worker:
         station = env.get('RK3588_LN160_STATION')
         return cls(state_path=env.get('RK3588_LN160_STATE', '~/rtk/ln160.json'),
                    station_path=os.path.expanduser(station) if station else None,
-                   adapter=env.get('RK3588_LN160_ADAPTER', 'hci0'),
+                   adapter=env.get('RK3588_LN160_ADAPTER', 'ud100'),
                    pin=env.get('RK3588_LN160_PIN', '0000'),
                    channel=int(ch) if ch and ch.isdigit() and 1 <= int(ch) <= 30 else None,
                    rate=num('RK3588_LN160_RATE', 0, 0, 2), average=num('RK3588_LN160_AVERAGE', 0, 0, 4))

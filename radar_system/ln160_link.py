@@ -8,6 +8,7 @@
 - 扫描：只在 App 点「搜索」时做 12 s 经典蓝牙扫描，不常驻扫描（和车载 WiFi 热点同一颗芯片，少占空口）。
 所有 D-Bus 调用都在 ln160_node 的蓝牙线程里做。
 """
+from pathlib import Path
 import re
 import shutil
 import socket
@@ -35,13 +36,35 @@ def looks_like_ln(name):
     return bool(name) and str(name).upper().startswith('LN-')
 
 
-def sdp_channel(address, timeout=8.0):
+def ud100_adapter(root=Path('/sys/class/bluetooth')):
+    """Resolve the USB controller each time it is opened; hci numbers can change after replug."""
+    matches = []
+    for entry in root.glob('hci*'):
+        if not re.fullmatch(r'hci[0-9]+', entry.name):
+            continue
+        for parent in entry.resolve().parents:
+            try:
+                usb_id = ((parent / 'idVendor').read_text().strip().lower(),
+                          (parent / 'idProduct').read_text().strip().lower())
+            except OSError:
+                continue
+            if usb_id == ('0a12', '0001'):
+                matches.append(entry.name)
+            break
+    if not matches:
+        raise ValueError('未找到 UD100（USB 0a12:0001），请检查 RK3588 的 USB 连接')
+    if len(matches) > 1:
+        raise ValueError('有多个相同 USB 蓝牙适配器，请用 RK3588_LN160_ADAPTER 指定 hci 编号')
+    return matches[0]
+
+
+def sdp_channel(address, adapter, timeout=8.0):
     """sdptool 查对方 SPP 的 RFCOMM 通道；查不到返回 None。"""
     tool = shutil.which('sdptool')
     if not tool:
         return None
     try:
-        out = subprocess.run([tool, 'search', '--bdaddr', address, 'SP'], capture_output=True,
+        out = subprocess.run([tool, '-i', adapter, 'search', '--bdaddr', address, 'SP'], capture_output=True,
                              text=True, timeout=timeout).stdout
     except (OSError, subprocess.SubprocessError):
         return None
@@ -49,12 +72,13 @@ def sdp_channel(address, timeout=8.0):
     return int(m.group(1)) if m else None
 
 
-def open_rfcomm(address, channel, timeout=12.0):
+def open_rfcomm(address, channel, local_address, timeout=12.0):
     """连对方 RFCOMM 通道，返回非阻塞 socket。认证/加密由内核按安全级别先做完。"""
     sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
     try:
         sock.setsockopt(SOL_BLUETOOTH, BT_SECURITY, struct.pack('BB', BT_SECURITY_MEDIUM, 0))
         sock.settimeout(timeout)
+        sock.bind((normalize_address(local_address), 0))
         sock.connect((address, int(channel)))
         sock.setblocking(False)
         return sock
@@ -67,7 +91,7 @@ class Bluez:
     """BlueZ D-Bus：扫描、查设备、配对。没有 python3-dbus / gi 或没有蓝牙适配器时构造就抛错。"""
 
     def __init__(self, adapter='hci0', pin='0000'):
-        if not re.fullmatch(r'hci[0-9]+', adapter):
+        if adapter != 'ud100' and not re.fullmatch(r'hci[0-9]+', adapter):
             raise ValueError('蓝牙适配器名无效')
         import dbus
         import dbus.service
@@ -77,7 +101,7 @@ class Bluez:
         self.dbus = dbus
         self.context = GLib.MainContext.default()
         self.bus = dbus.SystemBus()
-        self.adapter_path = '/org/bluez/' + adapter
+        self.selector = adapter
         self.pin = pin
         self.scan_until = None
         self.agent = None
@@ -96,6 +120,18 @@ class Bluez:
 
     def _objects(self):
         return self._iface('/', 'org.freedesktop.DBus.ObjectManager').GetManagedObjects(timeout=2.0)
+
+    @property
+    def adapter(self):
+        return ud100_adapter() if self.selector == 'ud100' else self.selector
+
+    @property
+    def adapter_path(self):
+        return '/org/bluez/' + self.adapter
+
+    def local_address(self):
+        props = self._iface(self.adapter_path, 'org.freedesktop.DBus.Properties')
+        return normalize_address(props.Get('org.bluez.Adapter1', 'Address', timeout=2.0))
 
     def device_path(self, address):
         return self.adapter_path + '/dev_' + address.replace(':', '_')

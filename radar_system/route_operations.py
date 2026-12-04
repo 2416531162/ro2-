@@ -61,6 +61,7 @@ def tail(sections, distance):
             remaining.paint_spans=None if section.paint_spans is None else [(max(0.,a-consumed),b-consumed) for a,b in section.paint_spans if b>consumed]
             if remaining.paint_spans:
                 remaining.paint_from_m,remaining.paint_to_m=remaining.paint_spans[0][0],remaining.paint_spans[-1][1]
+            remaining.pause_after=getattr(section,'pause_after',None)
             remaining.paint_dashed=getattr(section,'paint_dashed',False)
             if remaining.paint_spans == []:remaining.field_role='transit'
             out.append(remaining)
@@ -328,7 +329,7 @@ class RouteOperations:
                             pieces=[[p.length, p.kappa] for p in sec.path.pieces],speed=getattr(sec,'cruise_mps',None),
                             field_role=getattr(sec,'field_role',None),paint_from=getattr(sec,'paint_from_m',0.0),
                             paint_to=sec.paint_to_m,paint_spans=sec.paint_spans,continuous_after=sec.continuous_after,
-                            entry_speed=getattr(sec,'entry_speed_mps',None),
+                            entry_speed=getattr(sec,'entry_speed_mps',None),pause_after=getattr(sec,'pause_after',None),
                             **({'paint_dashed':True} if getattr(sec,'paint_dashed',False) else {})))
         return out
 
@@ -344,6 +345,7 @@ class RouteOperations:
             restored.paint_from_m=float(sec.get('paint_from') or 0.0)
             restored.paint_to_m=sec.get('paint_to')
             restored.paint_spans=sec.get('paint_spans')
+            restored.pause_after=sec.get('pause_after')
             restored.paint_dashed=sec.get('paint_dashed') is True
             restored.continuous_after=sec.get('continuous_after',False)
             out.append(restored)
@@ -778,7 +780,7 @@ class RouteOperations:
             pass   # 没有位姿或喷头配置时只记开/关，App 照样断线，不画这个点
         self._paint_marks.append(dict(seq=self._paint_mark_seq, on=painting, x=x, y=y))
 
-    def pause(self, cmd, now):
+    def pause(self, cmd, now, reason='operator'):
         self.check_identity(cmd)
         if self.held:
             return '已暂停' if self.m.phase != 'PAUSING' else '正在停车'
@@ -788,12 +790,12 @@ class RouteOperations:
             self.capture(now, force=True)
         except ValueError:
             pass  # A disk error must never prevent the requested stop.
-        self.m.tracker.pause('operator')
+        self.m.tracker.pause(reason)
         self._arc_start_key=None
         self._arc_start_open=False
-        self.record.update(state='PAUSING', reason='operator')
+        self.record.update(state='PAUSING', reason=reason)
         self.preview = None
-        self.m.phase, self.m.message = 'PAUSING', '正在停车，任务进度已保留'
+        self.m.phase, self.m.message = 'PAUSING', ('门柱检查暂停：正在停车，确认后继续' if reason=='goal_post' else '正在停车，任务进度已保留')
         self.m._usable_since = self.still_since = None
         try:
             self.save()
@@ -836,7 +838,7 @@ class RouteOperations:
         self.still_since = (self.still_since if self.still_since is not None else now) if still else None
         if self.still_since is not None and now - self.still_since >= 0.3 - 1e-8:
             self.record.update(state='PAUSED')
-            self.m.phase, self.m.message = 'PAUSED', '已暂停，可手动挪车；点继续作业恢复'
+            self.m.phase, self.m.message = 'PAUSED', ('门柱检查暂停：核对周围空间后，点继续作业' if self.record.get('reason')=='goal_post' else '已暂停，可手动挪车；点继续作业恢复')
             self.m._close_log()
             try:
                 self.save()
@@ -873,6 +875,9 @@ class RouteOperations:
         if not 0<=now-value.get('created_at',-1e9)<=60:raise ValueError('规划已过期，请重新计算')
         if value.get('origin')!=self.m._origin() or value.get('route_rev')!=self.m.route_rev:
             raise ValueError('地图或车辆路线已变化，请重新规划')
+        from field_planner import check_field_entry, polygon
+        outline,planes=polygon(value.get('boundary'))
+        check_field_entry((p.x,p.y),outline,planes)
         start=value.get('start',[])
         if len(start)!=3 or math.hypot(p.x-start[0],p.y-start[1])>.10 or abs(rp.wrap(p.yaw-start[2]))>math.radians(5):
             raise ValueError('车辆位置或朝向已变化，请重新规划')
@@ -897,6 +902,7 @@ class RouteOperations:
             sec=Section(direction,Path(tuple(pose),pieces))
             sec.cruise_mps=rp._number(item.get('speed'),'分段速度',.02,MAX_SECTION_SPEED)
             sec.field_role=item.get('role')
+            sec.pause_after=item.get('pause_after')
             sec.continuous_after=item.get('continuous_after',False)
             sec.entry_speed_mps=rp._number(item['entry_speed'],'接入速度',.02,MAX_SECTION_SPEED) if item.get('entry_speed') is not None else None
             # 刷线段前面的直线助跑不喷（field_planner.RUN_IN_M）；旧规划没有这一项按 0
@@ -1014,14 +1020,19 @@ class RouteOperations:
         elif operation == 'resume' and field:
             if r.get('field_profile') and r['field_profile'] != self.field_profile(r):
                 raise ValueError('车辆参数已改变，不能套用旧断点')
-            from field_planner import Settings, polygon, transit, speed_for, transit_limit, path_violation, pivot_violation
+            from field_planner import Settings, polygon, check_field_entry, transit_limit, path_violation, pivot_violation
             saved=r.get('field_context')
             if not saved:raise ValueError('任务缺少场地边界，请重新规划')
-            _,planes=polygon([list(self.m.fusion.to_local(*q)) for q in saved['boundary']])
+            outline,planes=polygon([list(self.m.fusion.to_local(*q)) for q in saved['boundary']])
+            check_field_entry(car,outline,planes)
             cfg=Settings(saved['forward'],saved['right'],self.m.body,self.m.min_route_radius+.001,
                          r['cruise'],saved['transit_speed'],yaw_rate=self.m.geo.pivot_rate_rad_s,
                          yaw_accel=self.m.geo.pivot_accel_rad_s2,accel=self.m.path_cfg.accel_mps2,
                          lateral_accel=self.m.path_cfg.lat_accel_mps2,turn=saved.get('turn','pivot'),turn_radius=saved.get('turn_radius',1.))
+            import field_details as details
+            from field_rework import decode_source
+            source=decode_source(r['field_source'],self.m.fusion) if r.get('field_source') else {}
+            items=details.obstacles(source,cfg)
             first=rest[0]
             extra=max(0.0,cfg.run_in-first.paint_from_m) if first.field_role=='paint' and first.direction>0 else 0.0
             if extra>1e-6:
@@ -1035,12 +1046,14 @@ class RouteOperations:
                 lead.paint_dashed=getattr(first,'paint_dashed',False)
                 lead.entry_speed_mps=getattr(first,'entry_speed_mps',None)
                 lead.continuous_after=first.continuous_after
-                rest=[lead]+rest[1:]
-            entry,cost,_=transit(car,rest[0].car_pose(0),planes,cfg)
+                lead.pause_after=getattr(first,'pause_after',None)
+                if details.sections_clear([lead],items):rest=[lead]+rest[1:]
+                else:extra=0.
+            if not details.sections_clear(rest,items):raise ValueError('剩余路线与实测障碍冲突，请重新规划')
+            entry,cost,_=details.connector(car,rest[0].car_pose(0),planes,cfg,items)
             for sec in entry:
                 sec.cruise_mps=transit_limit(sec,cfg);sec.field_role='transit'
             entry_m=sum(s.path.length for s in entry)
-            if entry_m>rp.MAX_ENTRY_M:raise ValueError('请先手动开到断点附近，再预览接入')
             entry_m+=extra    # 助跑接在剩余路线前面，进度从断点算起
             plan=entry+rest
             if cfg.turn=='arc':
@@ -1092,6 +1105,10 @@ class RouteOperations:
                 (r['id'] if r else None) != v['job_id'] or (r['cursor_m'] if r else None) != v['cursor'] or
                 math.hypot(p.x - v['car'][0], p.y - v['car'][1]) > 0.10 or abs(rp.wrap(p.yaw - v['car'][2])) > math.radians(5)):
             raise ValueError('车辆位置或任务已改变，请重新预览')
+        if v.get('field_plan'):
+            from field_planner import check_field_entry, polygon
+            outline,planes=polygon([list(self.m.fusion.to_local(*q)) for q in r['field_context']['boundary']])
+            check_field_entry((p.x,p.y),outline,planes)
         if v.get('field_plan') and r.get('field_source') and operation == 'rework':
             if (v['field_source_hash'] != r.get('field_source_hash') or
                     signature(r['field_source']) != r['field_source_hash'] or self.field_profile(r) != r['field_profile']):

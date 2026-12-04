@@ -7,6 +7,7 @@ vehicle paths; it does not operate a pump or claim measured paint coverage.
 import math
 from itertools import product
 from dataclasses import dataclass, replace
+import field_details as details
 import route_plan as rp
 from path_tracker import Path, Section
 from motion_speeds import DEFAULT_PAINT_SPEED, DEFAULT_TRANSIT_SPEED, MAX_SECTION_SPEED, TURN_SPEED_MPS, PAINT_ARC_SPEED_MPS
@@ -107,6 +108,23 @@ def travel_spans(ranges, length, reverse=False, offset=None):
 
 def point(v):
     return rp._pair(v, '场地坐标', (-1000, -1000), (1000, 1000))
+
+
+# 作业起点到场地最近边界的平面距离；场内为 0，转场路线长度另算。
+FIELD_ENTRY_LIMIT_M = 150.0
+
+
+def check_field_entry(start, outline, planes):
+    x,y=start[:2]
+    if not math.isfinite(x) or not math.isfinite(y):
+        raise ValueError('车辆位置无效')
+    if all(nx*x+ny*y >= c for nx,ny,c in planes):
+        return 0.
+    distance=min(details.distance_segment((x,y),a,b) for a,b in zip(outline,outline[1:]+outline[:1]))
+    # 经纬度往返换算会在恰好 150 m 时产生浮点舍入误差。
+    if distance>FIELD_ENTRY_LIMIT_M+1e-8:
+        raise ValueError('车辆距球场最近边界超过 150 米，请先开到 150 米范围内')
+    return distance
 
 
 def polygon(raw):
@@ -684,6 +702,31 @@ def optimize_order(groups,start,cfg,evals=None):
     return best[1],choose(original)[1]
 
 
+def safe_options(stroke,cfg,planes,items):
+    # 缩短保护缺口旁的助跑，整段车身和喷头都必须能避开实测障碍。
+    if not stroke.get('post_guard'):
+        return [v for v in stroke_options(stroke,cfg,planes) if details.sections_clear([v['section']],items)]
+    safe={}
+    for run in (cfg.run_in,cfg.run_in/2,0.):
+        for v in stroke_options(stroke,replace(cfg,run_in=run),planes):
+            if not details.sections_clear([v['section']],items):continue
+            if cfg.turn=='arc':
+                # 弧线进线时须能从柱旁转入这一助跑起点；必要时为这个方向缩短助跑。
+                length=math.pi*cfg.turn_radius/2
+                if not any(details.sections_clear([Section(1,Path(rp.advance(*v['start'],-length,k),[(length,k)]))],items)
+                           for k in (1/cfg.turn_radius,-1/cfg.turn_radius)):
+                    continue
+            v['post_guard']=True
+            safe.setdefault(v['reverse'],v)
+    return list(safe.values())
+
+
+def checked_entry(start,option,planes,cfg,items):
+    if not items:return entry(start,option,planes,cfg)
+    path,cost,turns=details.connector(start,option['start'],planes,cfg,items)
+    return path,add_scores(cost,option['score']),turns,option['section'],option['paint_from']
+
+
 def assemble(selected,start,planes,cfg,connect=None):
     motions=[];pivots=[];score=(0,0,0);pose=start
     for option in selected:
@@ -704,12 +747,12 @@ def assemble(selected,start,planes,cfg,connect=None):
         spans=None if option.get('paint_offsets') is None else [(paint_from+a,paint_from+b) for a,b in option['paint_offsets']]
         if spans:paint_from,paint_to=spans[0][0],spans[-1][1]
         motions.extend(dict(section=s,role='transit',speed=transit_limit(s,cfg),id=option['id']) for s in path)
-        motions.append(dict(section=section,role='paint',speed=option['speed'],id=option['id'],paint_from=paint_from,paint_to=paint_to,entry_speed=entry_speed,paint_spans=spans))
+        motions.append(dict(section=section,role='paint',speed=option['speed'],id=option['id'],paint_from=paint_from,paint_to=paint_to,entry_speed=entry_speed,paint_spans=spans,pause_after='goal_post' if option.get('post_guard') else None))
         pose=option['end']
     return motions,score,pivots
 
 
-def improve_actual_order(selected,baseline,groups,start,planes,cfg):
+def improve_actual_order(selected,baseline,groups,start,planes,cfg,items=()):
     """Refine against real connectors, including reversing and body sweeps.
 
     A deterministic bound on new connectors keeps a large field responsive. Both
@@ -717,14 +760,18 @@ def improve_actual_order(selected,baseline,groups,start,planes,cfg):
     """
     cache={}
     def connect(a,v):
-        key=(a,v['start'])
-        if key not in cache:cache[key]=entry(a,v,planes,cfg)
+        key=(a,id(v))
+        if key not in cache:
+            try:cache[key]=checked_entry(a,v,planes,cfg,items)
+            except details.NoClearPath:cache[key]=None
         return cache[key]
     def evaluate(order,limit=None):
         pose=start;score=(0,0,0)
         for v in order:
-            if limit is not None and len(cache)>=limit and (pose,v['start']) not in cache:return None
-            score=add_scores(score,connect(pose,v)[1]);pose=v['end']
+            if limit is not None and len(cache)>=limit and (pose,id(v)) not in cache:return None
+            leg=connect(pose,v)
+            if leg is None:return (math.inf,math.inf,math.inf)
+            score=add_scores(score,leg[1]);pose=v['end']
         return score
     best_score=evaluate(selected);baseline_score=evaluate(baseline)
     # 车在场外或贴边起步时，近似代价看不出头一段转场会不会把车身甩出允许范围：换离车近的几条线打头再用真实转场比。
@@ -749,13 +796,30 @@ def improve_actual_order(selected,baseline,groups,start,planes,cfg):
                     selected,best_score,improved=trial,score,True
             if len(cache)>=limit:break
         if not improved or len(cache)>=limit:break
+    if not math.isfinite(best_score[0]):raise details.NoClearPath("没有找到可避开实测门柱或障碍的接入路径")
     return selected,assemble(selected,start,planes,cfg,connect)
+
+
+def first_approach(motions):
+    """从预览的车位到首次划线的后轴路径，含并入刷线段的转场和助跑。"""
+    lines=[]
+    distance=0.
+    for motion in motions:
+        section=motion['section']
+        painting=motion['role']=='paint'
+        length=motion['paint_from'] if painting else section.path.length
+        if length>0:
+            steps=min(512,max(1,math.ceil(length/.4)))
+            lines.append([[round(v,4) for v in section.car_pose(length*i/steps)[:2]] for i in range(steps+1)])
+            distance+=length
+        if painting:break
+    return lines,distance
 
 
 def serialize_motion(m):
     s=m['section'];x,y,h=s.path.pose(0)
     return dict(direction=s.direction,start=[x,y,h],pieces=[[p.length,p.kappa] for p in s.path.pieces],
-                speed=m['speed'],role=m['role'],element_id=m['id'],paint_from=m.get('paint_from',0.0),paint_to=m.get('paint_to'),entry_speed=m.get('entry_speed'),continuous_after=m.get('continuous_after',False),
+                speed=m['speed'],role=m['role'],element_id=m['id'],pause_after=m.get('pause_after'),paint_from=m.get('paint_from',0.0),paint_to=m.get('paint_to'),entry_speed=m.get('entry_speed'),continuous_after=m.get('continuous_after',False),
                 paint_spans=None if not m.get('paint_spans') else [[a,b] for a,b in m['paint_spans']])
 
 
@@ -828,17 +892,15 @@ def plan(job,start,cfg):
     outline,planes=polygon(job.get('boundary'))
     if len(start)!=3 or not all(isinstance(v,(int,float)) and math.isfinite(v) for v in start):
         raise ValueError('车辆位置无效')
-    # The entire interior is reachable; outside the field retain the existing entry-distance limit.
-    if any(nx*start[0]+ny*start[1]<c for nx,ny,c in planes):
-        def distance_to_edge(a,b):
-            dx,dy=b[0]-a[0],b[1]-a[1]
-            t=max(0,min(1,((start[0]-a[0])*dx+(start[1]-a[1])*dy)/(dx*dx+dy*dy)))
-            return math.hypot(start[0]-a[0]-t*dx,start[1]-a[1]-t*dy)
-        if min(distance_to_edge(a,b) for a,b in zip(outline,outline[1:]+outline[:1]))>rp.MAX_ENTRY_M:
-            raise ValueError('车辆离场地太远，请先手动开到场地附近')
+    boundary_distance=check_field_entry(start,outline,planes)
     requested=parse_selection(job['selected_strokes']) if 'selected_strokes' in job else None
     strokes,manual=parse_strokes(job.get('elements'),requested)
-    groups=[stroke_options(s,cfg,planes) for s in strokes]
+    items=details.obstacles(job,cfg)
+    strokes,gaps=details.guarded_strokes(strokes,items,cfg)
+    manual.extend(gaps)
+    if gaps and job.get('pause_at_posts',True) is not True:raise ValueError('固定门柱保护暂停不能关闭')
+    if not strokes:raise ValueError('所选线段没有可执行的划线范围')
+    groups=[safe_options(stroke,cfg,planes,items) for stroke in strokes]
     if execution_order=='drawing':groups=[[v for v in group if not v['reverse']] for group in groups]
     # 从哪头开始（可选 job.start_end，route_plan.START_ENDS，2026-11-29 用户「自动或手动选择开始画线的端点」）：只有一条线
     # 或一段弧的图纸（如两点虚线）能手动选，first 从图形起点（折线第 1 个点、弧的起角）画、last 反着画；auto 由规划挑
@@ -855,14 +917,16 @@ def plan(job,start,cfg):
         selected,(motions,score,pivots)=corner_flow(groups,start,planes,cfg)
     elif execution_order=='drawing':
         selected=[group[0] for group in groups]
-        motions,score,pivots=assemble(selected,start,planes,cfg)
+        motions,score,pivots=assemble(selected,start,planes,cfg,lambda a,v:checked_entry(a,v,planes,cfg,items))
     else:
         selected,baseline=optimize_order(groups,start,cfg)
-        selected,(motions,score,pivots)=improve_actual_order(selected,baseline,groups,start,planes,cfg)
+        selected,(motions,score,pivots)=improve_actual_order(selected,baseline,groups,start,planes,cfg,items)
     # 分段仍保留独立的喷线范围，控制器只把相切前进段无停顿交接。
     if cfg.turn=='arc':
         for i,m in enumerate(motions):
-            m['continuous_after']=i<len(motions)-1
+            m['continuous_after']=i<len(motions)-1 and not m.get('pause_after')
+    if items and not details.sections_clear([m['section'] for m in motions],items):
+        raise ValueError('规划路线与实测门柱或障碍冲突，请重新选择作业范围')
     preview=[];outside=[];outside_seconds=0.0
     for motion in motions:
         sec=motion['section'];n=max(1,min(2048,math.ceil(sec.path.length/.5)))
@@ -893,7 +957,8 @@ def plan(job,start,cfg):
             outside.append(dict(element_id='turn',role='turn',outside_m=peak,body=corner_positions(witness,cfg.body)))
     # 排序时绕圈切进圆弧的外伸按空地以内算（loop_entry），报告按实际最大外伸
     peak=max([score[1]]+[o['outside_m'] for o in outside])
-    return dict(version=1,execution_order=execution_order,start_end=start_end,objective='inside_then_time',wet_paint_considered=False,global_optimum=False,
+    approach,approach_m=first_approach(motions)
+    return dict(field_entry_limit_m=FIELD_ENTRY_LIMIT_M,field_boundary_distance_m=boundary_distance,approach=approach,approach_m=approach_m,field_details_version=1,post_pause_count=sum(m.get('pause_after')=='goal_post' for m in motions[:-1]),version=1,execution_order=execution_order,start_end=start_end,objective='inside_then_time',wet_paint_considered=False,global_optimum=False,
                 turn=cfg.turn,turn_radius=cfg.turn_radius if cfg.turn=='arc' else cfg.radius if cfg.turn=='lock' else None,
                 pivot_count=len(pivots),reverse_count=sum(m['section'].direction<0 for m in motions),
                 selection_mode='selected' if requested is not None else 'all',

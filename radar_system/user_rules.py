@@ -280,6 +280,9 @@ FAST_FOLLOW_E_M = 0.02
 FAST_FOLLOW_RATE_M = 0.10
 # 往回拉（11-21，「线头不能变差」）：线头后 HEAD_M 内每米横偏给 HEAD_K_E 的车头偏、最多 HEAD_MAX_BIAS_DEG；
 # 再 HEAD_BLEND_M 内过渡到 K_E、最多 MAX_BIAS_DEG
+# 直线开喷后这段距离内限制送给内环的参考角速度；设 0 可复跑原策略。
+HEAD_RATE_WINDOW_M = 4.0
+HEAD_RATE_RAMP_M = 0.5
 HEAD_K_E = 0.8
 HEAD_MAX_BIAS_DEG = 1.0
 HEAD_M = 3.0
