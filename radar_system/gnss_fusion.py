@@ -2320,7 +2320,7 @@ class GnssFusion:
             # （2026-10-07 仿真：遮挡多的 100 m 线 16 趟暂停 141 次里 124 次是这个；用户：「不能停车，丝滑切换，也不能停喷」）
             if not holding and not (cfg.rtk_hold_s > 0 and s.t - s.fixed_t <= cfg.rtk_hold_s + 1e-9):
                 usable = False
-        if sigma_yaw > math.radians(cfg.control_sigma_yaw_deg):
+        if not cfg.wheel_heading_only and sigma_yaw > math.radians(cfg.control_sigma_yaw_deg):
             reasons.append('heading_uncertain')
             # 测向断了、基线不对时 IMU 无缝接上航向（2026-10-05 用户：「能不能无感 imu 接上继续走，不能停」）：
             # IMU 正常就照常能开，只提示；IMU 也不能用时才要有效测向

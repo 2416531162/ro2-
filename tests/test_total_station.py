@@ -306,6 +306,20 @@ class WithoutImu(unittest.TestCase):
             self.assertEqual(pose.yaw_source, 'wheel_course')
         self.assertAlmostEqual(math.degrees(gf._wrap(pose.yaw - car.yaw)), 0.0, delta=2.0)
 
+    def test_heading_uncertainty_alone_does_not_block_fresh_prism_and_wheels(self):
+        m, fusion = mission(no_imu=True)
+        car = Car(m, use_imu=False)
+        car.run(1.0)
+        self.assertIn('车头已确定', orient(m, car))
+        car.run(.5)
+        cov = list(fusion._s.p)
+        cov[7] = math.radians(3.48) ** 2
+        fusion._s.p = tuple(cov)
+        pose = fusion._pose()
+        self.assertAlmostEqual(math.degrees(pose.sigma_yaw), 3.48)
+        self.assertTrue(pose.usable_for_control, pose.reasons)
+        self.assertNotIn('heading_uncertain', pose.reasons)
+
     def test_missing_wheels_or_prism_stops_and_wheel_gap_clears_heading(self):
         m, fusion = mission(no_imu=True)
         car = Car(m, use_imu=False)

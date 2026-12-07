@@ -573,7 +573,7 @@ def total_station_config(config, *, no_imu=False):
         return station
     return dataclasses.replace(station, wheel_heading_only=True, tilt_compensation_enabled=False,
                                sensor_failover_enabled=False, track_lag_m=0.0,
-                               course_align_distance_m=0.25, control_sigma_yaw_deg=3.0)
+                               course_align_distance_m=0.25)
 
 
 def main():
