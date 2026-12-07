@@ -384,6 +384,11 @@ class StationManager:
     def command(self, msg, now, wall, connected=True):
         """App 的设站指令（ln160 op 'station'，action 见下）→ (ok, 说明)。"""
         action = msg.get('action')
+        if action == 'auto_origin':
+            if not connected or self.mode != 'none' or self.capture is not None or self.known:
+                return False, '已有坐标系或正在设站'
+            self._apply('instrument', INSTRUMENT_ORIGIN, wall)
+            return True, '已用仪器作为采点坐标原点'
         if action == 'origin':
             # 仪器即原点：仪器中心 (0, 0, 0)，水平角 0 方向当北
             self._apply('instrument', INSTRUMENT_ORIGIN, wall)

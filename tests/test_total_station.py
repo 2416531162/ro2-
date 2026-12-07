@@ -173,7 +173,8 @@ def mission(*, no_imu=False):
     fusion = gf.GnssFusion(cfg)
     fusion.set_origin(rules.TS_ORIGIN_LAT, rules.TS_ORIGIN_LON, rules.TS_ORIGIN_HEIGHT_M)
     m = LineMission(fusion, gf, single_config=cfg)
-    m.position_source = STATION_NO_IMU if no_imu else 'total_station'
+    if no_imu:
+        m.position_source = STATION_NO_IMU
     return m, fusion
 
 

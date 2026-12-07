@@ -222,6 +222,15 @@ class Manager(unittest.TestCase):
         self.assertIsNone(self.m.on_mfild(mfild(), 1.0, 1.0))
         self.assertEqual(self.m.status(1.0)['reason'], '还没设站')
 
+    def test_automatic_origin_is_applied_once_and_keeps_the_frame(self):
+        manager = st.StationManager()
+        self.assertTrue(manager.command({'action': 'auto_origin'}, 1.0, 10.0)[0])
+        self.assertFalse(manager.command({'action': 'auto_origin'}, 2.0, 11.0)[0])
+        self.assertEqual(manager.applied_at, 10.0)
+        manager.invalidate('仪器已移动')
+        self.assertFalse(manager.command({'action': 'auto_origin'}, 3.0, 12.0)[0])
+        self.assertFalse(manager.valid)
+
     def test_instrument_origin_outputs_site_point(self):
         ok, _ = self.m.command({'action': 'origin'}, 1.0, 1000.0)
         self.assertTrue(ok)
@@ -550,7 +559,7 @@ class TotalStationLn160Input(unittest.TestCase):
         import total_station_node
         n = total_station_node.TotalStationNode(link=mock.Mock(kind='serial', name='/dev/x'), clock=lambda: 1.0,
                                                 start=False, input_kind='text')
-        self.assertEqual(n.handle(b'1,2,3\n', 1.0), 1)
+        self.assertEqual(n.feed_bytes(b'1,2,3\n', 1.0), 1)
         self.assertEqual(n.status(1.0)['total_station']['input'], 'text')
         with self.assertRaises(ValueError):
             total_station_node.TotalStationNode(input_kind='serial', start=False)

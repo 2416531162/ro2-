@@ -690,7 +690,9 @@ def total_station_telemetry(ts):
         return None
     ln = ts.get('ln160') if isinstance(ts.get('ln160'), dict) else {}
     st = ln.get('station') if isinstance(ln.get('station'), dict) else {}
+    prism = ts.get('prism') or {}
     return {'input': ts.get('input'), 'connected': bool(ts.get('connected')), 'error': ts.get('error'),
+            'prism': {key: _num(prism.get(key), 5) for key in ('east', 'north', 'sample_mono', 'frame')} if prism else None,
             'rate_hz': _num(ts.get('rate_hz'), 1), 'age_s': _num(ts.get('age_s'), 2),
             'instrument_hz': _num(ln.get('hz'), 1), 'quality': ln.get('quality'),
             'quality_text': ln.get('quality_text'), 'locked': ln.get('quality') in ('valid', 'averaging'),

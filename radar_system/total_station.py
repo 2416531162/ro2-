@@ -168,7 +168,7 @@ def ln160_summary(s, now_wall):
         'hz': s.get('hz'), 'quality': m.get('quality'), 'quality_text': m.get('quality_text'),
         'tracking': m.get('tracking'), 'mfild_age_s': m.get('age_s'),
         'station': {k: st.get(k) for k in ('mode', 'mode_text', 'valid', 'reason', 'station', 'generation',
-                                           'hz_clockwise', 'gap', 'disconnected_s')},
+                                           'hz_clockwise', 'gap', 'disconnected_s', 'applied_at')},
     }
 
 

@@ -38,6 +38,7 @@ from robot_core.service_watchdog import watchdog
 from total_station import JumpGate, TotalStationStream, TsConfig, ln160_summary, start_problem
 
 RATE_WINDOW_S = 2.0
+STAKE_POINT_MAX_AGE_S = 0.5
 SITE_POINT_MAX_AGE_S = 1.0     # ln160 节点转过来的点收到时刻离现在超过这么久（积压、时钟不对）不用
 
 
@@ -105,6 +106,7 @@ class TotalStationNode(Node):
         self.input = input_kind or rules.TS_INPUT
         if self.input not in ('ln160', 'text'):
             raise ValueError("TS_INPUT 只能是 'ln160' 或 'text'")
+        self._auto_origin_at = -math.inf
         self.ln160 = None                        # 最近一次 /ln160/status（dict）
         self.site_rejected = 0
         self.jumps = JumpGate()                  # 物理上不可能的跳变直接丢（user_rules.TS_JUMP_*）
@@ -122,8 +124,9 @@ class TotalStationNode(Node):
         self.pub_raw = self.create_publisher(String, '/gnss/raw', 50)
         self.pub_status = self.create_publisher(String, '/gnss/status', 1)
         self.pub_fix = self.create_publisher(NavSatFix, '/gnss/fix', 10)
-        self.create_timer(0.5, self.publish_status)
+        self.create_timer(0.1, self.publish_status)
         if self.input == 'ln160':
+            self.pub_station_command = self.create_publisher(String, '/ln160/command', 10)
             self.create_subscription(String, '/ln160/site_point', self.on_site_point, 50)
             self.create_subscription(String, '/ln160/status', self.on_ln160_status, 5)
             self.reader = None
@@ -166,9 +169,19 @@ class TotalStationNode(Node):
             d = json.loads(msg.data)
         except (TypeError, ValueError):
             return
-        if isinstance(d, dict):
-            with self.lock:
-                self.ln160 = d
+        if not isinstance(d, dict):
+            return
+        with self.lock:
+            self.ln160 = d
+        station = d.get('station') or {}
+        mfild = d.get('mfild') or {}
+        now = self.clock()
+        if (station.get('mode') == 'none' and not station.get('known') and not station.get('capture')
+                and d.get('state') == 'connected' and mfild.get('quality') in rules.TS_LN160_QUALITIES
+                and 0 <= (mfild.get('age_s') if mfild.get('age_s') is not None else math.inf) <= STAKE_POINT_MAX_AGE_S
+                and now - self._auto_origin_at >= 2.0):
+            self._auto_origin_at = now
+            self.pub_station_command.publish(String(data='{"op":"station","action":"auto_origin"}'))
 
     def _publish(self, messages, t_rx):
         with self.lock:
@@ -234,6 +247,13 @@ class TotalStationNode(Node):
                           ln160=summary, site_rejected=self.site_rejected, jumps=self.jumps.status(),
                           start_problem=start_problem(summary, age_fix, rules.TS_START_MAX_AGE_S,
                                                       tuple(rules.TS_LN160_QUALITIES)))
+                station = (summary or {}).get('station') or {}
+                if (m is not None and not ts['start_problem'] and age_fix <= STAKE_POINT_MAX_AGE_S
+                        and station.get('applied_at') is not None
+                        and station['applied_at'] == (m.get('ln160') or {}).get('frame')):
+                    point = m['total_station']
+                    ts['prism'] = dict(east=point['east'], north=point['north'], sample_mono=m['t_rx'],
+                                       frame=station['applied_at'])
             else:
                 ts.update(link=self.link.kind, device=self.link.name, input='text', connected=self.connected,
                           connects=self.connects, error=self.error, rate_hz=rate, jumps=self.jumps.status())
