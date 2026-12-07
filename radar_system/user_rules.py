@@ -479,8 +479,10 @@ ENTRY_TURNS = ('pivot', 'arc')
 ENTRY_ARC_LEARN_M = 0.5
 # 原地转：车头差超过这么多才转（09-30）
 PIVOT_MIN_DEG = 5.0
-# 全站仪无 IMU：按实际估计的车头与下一段方向的夹角确认转向是否到位。
-TS_PIVOT_MAX_ERROR_DEG = 2.0
+# 全站仪无 IMU：原地转只做一次粗对准。余下的角差用低速跟踪消除。
+TS_PIVOT_APPROX_DEG = 10.0
+TS_PIVOT_ENTRY_SPEED_MPS = 0.2
+TS_PIVOT_STALL_S = 1.2
 # 原地转回弹补偿（11-27 用户「做」，path_tracker.PivotRebound）：c30c07fd 实测 7 趟原地转，停下后车头都往回弹 1.4–3.3°，
 # 加上刹得早一点，停稳后都没转够 1.5–4.9°（中位 2.8°，方向总是和转的方向相反）；差在 PIVOT_MIN_DEG 以内不补转，
 # 全留给 2 m 助跑，喷线起点车头还偏 0.2–1.0°，线头前 1–2 m 冲出 1 cm 左右（每趟起步都有点歪）。

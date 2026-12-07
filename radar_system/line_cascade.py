@@ -35,6 +35,7 @@ REASON_TEXT = {
     'no_imu': '没有 IMU 航向（/imu/data）',
     # 路线 / 场地作业（path_tracker.SectionTracker）的中止原因；原来直接把英文代码显示给用户（2026-10-04）
     'pivot_timeout': '原地转向没转到位（转了 20 s，或补转 2 次仍差 5° 以上）',
+    'cusp_heading_not_aligned': '转向后车头与接入方向偏差太大，已停止接入',
     'not_stopped_at_cusp': '换向前车没停稳',
     'off_line': '偏离路线太远',
     'paint_start_unready': '起步尚未收稳，已停止起喷；请继续作业预览重新接入原线头',

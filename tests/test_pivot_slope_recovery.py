@@ -95,19 +95,59 @@ class PivotFeedback(unittest.TestCase):
         self.assertFalse(tr.switching)
         self.assertEqual(tr.st.state, 'RUNNING')
 
-    def test_no_imu_turn_still_blocks_motion_when_heading_differs_from_next_leg(self):
+    def test_no_imu_turn_stops_once_and_corrects_remaining_angle_while_creeping(self):
         tr = tracker()
         before = pose()
         before.yaw_source = 'wheel_course'
         for _ in range(20):
             tr.update(before, DT)
+        self.assertTrue(tr.status()['pivoting'])
 
-        after = pose(86.5 * DEG)
-        after.yaw_source, after.sigma_yaw = 'wheel_course', 1.0 * DEG
-        for _ in range(70):
+        # First pivot has already begun braking. The wheels settle 12° short.
+        tr._pivot_braking = True
+        after = pose(78.0 * DEG)
+        after.yaw_source = 'wheel_course'
+        for _ in range(80):
             vx, _ = tr.update(after, DT)
             self.assertEqual(vx, 0.0)
-        self.assertTrue(tr.switching)
+            if not tr.switching:
+                break
+        self.assertFalse(tr.switching)
+        self.assertEqual(tr._turns, 1)
+        self.assertEqual(tr._pivot_recoveries, 0)
+        self.assertEqual(tr.st.state, 'RUNNING')
+        speed = max(tr.update(after, DT)[0] for _ in range(60))
+        self.assertGreater(speed, 0)
+        self.assertLessEqual(speed, pt.rules.TS_PIVOT_ENTRY_SPEED_MPS + 1e-9)
+
+    def test_no_imu_turn_does_not_drive_with_a_large_remaining_angle(self):
+        tr = tracker()
+        before = pose()
+        before.yaw_source = 'wheel_course'
+        for _ in range(20):
+            tr.update(before, DT)
+        tr._pivot_braking = True
+        after = pose(40.0 * DEG)
+        after.yaw_source = 'wheel_course'
+        for _ in range(80):
+            vx, _ = tr.update(after, DT)
+            self.assertEqual(vx, 0.0)
+            if tr.st.state == 'ABORTED':
+                break
+        self.assertEqual(tr.st.reason, 'cusp_heading_not_aligned')
+        self.assertEqual(tr._turns, 1)
+
+    def test_no_imu_turn_stops_trying_when_wheels_no_longer_make_progress(self):
+        tr = tracker()
+        stationary = pose()
+        stationary.yaw_source = 'wheel_course'
+        for _ in range(220):
+            vx, _ = tr.update(stationary, DT)
+            self.assertEqual(vx, 0.0)
+            if tr.st.state == 'ABORTED':
+                break
+        self.assertEqual(tr.st.reason, 'cusp_heading_not_aligned')
+        self.assertEqual(tr._turns, 1)
 
     def test_zero_command_does_not_end_turn_while_vehicle_is_rolling_back(self):
         tr=tracker()
