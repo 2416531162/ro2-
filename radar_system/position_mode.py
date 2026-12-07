@@ -7,7 +7,9 @@ import re
 import sys
 import tempfile
 
-MODES = ('gnss', 'total_station')
+STATION_NO_IMU = 'total_station_no_imu'
+STATION_MODES = ('total_station', STATION_NO_IMU)
+MODES = ('gnss', *STATION_MODES)
 
 
 class ModeChanged(Exception):
@@ -42,14 +44,21 @@ class Selection:
             data = json.loads(path.read_text())
         if not isinstance(data, dict) or any(data.get(k) not in MODES for k in ('source', 'legacy')):
             raise ValueError('车辆定位模式配置无效')
-        return cls(data['source'], data['legacy'], path)
+        source = data['source']
+        if source == 'total_station' and data.get('station_without_imu') is True:
+            source = STATION_NO_IMU
+        return cls(source, data['legacy'], path)
 
     def _write(self, first=False):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode='w', dir=self.path.parent, delete=False) as f:
             tmp = Path(f.name)
             try:
-                json.dump({'source': self.source, 'legacy': self.legacy}, f)
+                state = {'source': self.source, 'legacy': self.legacy}
+                if self.source == STATION_NO_IMU:
+                    # 老版本回滚时仍能读取设站坐标系和保留的路线。
+                    state.update(source='total_station', station_without_imu=True)
+                json.dump(state, f)
                 f.flush()
                 os.fsync(f.fileno())
                 if first:
@@ -76,9 +85,10 @@ class Selection:
 
     @property
     def mission_dir(self):
-        if self.source == self.legacy:
+        source = 'total_station' if self.source in STATION_MODES else self.source
+        if source == self.legacy:
             return self.path.parent
-        return self.path.parent / self.source
+        return self.path.parent / source
 
 
 def current():

@@ -21,6 +21,7 @@ import struct
 import threading
 
 from heading_hold import HoldConfig
+from position_mode import MODES as POSITION_MODES, STATION_MODES
 
 STRAIGHT = HoldConfig()     # IMU 定向直行的参数（hello 里告诉 app）
 
@@ -269,7 +270,7 @@ def parse_command(text):
             else:
                 out[name] = float(value)
     elif kind == 'position_mode':
-        if not out.get('id') or msg.get('source') not in ('gnss', 'total_station'):
+        if not out.get('id') or msg.get('source') not in POSITION_MODES:
             raise CommandError('定位模式需要指令 id 和有效来源')
         out['source'] = msg['source']
     elif kind == 'imu_source':
@@ -671,8 +672,8 @@ def rtk_telemetry(gnss, now):
                 # 双天线测出的车头方向（ENU 度，东 0 逆时针）：只在测向有效时给
                 yaw_deg=_num(g['heading'].get('yaw_deg'), 2) if g['heading'].get('valid') is True else None),
             # 定位来源：'total_station' 时 App 不显示卫星数 / RTK 固定解，改显示全站仪锁定、数据频率和设站（用户 12-01）
-            'position_source': 'total_station' if g.get('source') == 'total_station' else 'gnss',
-            'total_station': total_station_telemetry(g.get('total_station')) if g.get('source') == 'total_station'
+            'position_source': g['source'] if g.get('source') in STATION_MODES else 'gnss',
+            'total_station': total_station_telemetry(g.get('total_station')) if g.get('source') in STATION_MODES
             else None,
             'ntrip': {'configured': bool(n.get('configured')), 'connected': bool(n.get('connected')),
                       **({'enabled': n['enabled']} if isinstance(n.get('enabled'), bool) else {}),
@@ -825,7 +826,7 @@ def _line_estimation(ln):
             out['hold_limit_s'] = hold_limit
         if pose.get('speed_source') in ('wheel', 'gnss_doppler'):
             out['speed_source'] = pose['speed_source']
-        if pose.get('yaw_source') in ('imu', 'wheel'):
+        if pose.get('yaw_source') in ('imu', 'wheel', 'wheel_course'):
             out['yaw_source'] = pose['yaw_source']
 
     # 只在行驶中（非切换、非原地转向）透传直线 / 圆弧控制器状态，避免暂停或换段时显示上一段的旧状态
@@ -973,10 +974,10 @@ def build_telemetry(snap, *, now, seq):
     }
     line = _fresh(snap.get('line'), now, LINE_STALE_S) or {}
     selected = line.get('position_mode')
-    if selected in ('gnss', 'total_station'):
+    if selected in POSITION_MODES:
         receiver = out['rtk']
         active = selected if not receiver['stale'] and receiver['position_source'] == selected else None
-        out['position_mode'] = {'selected': selected, 'active': active}
+        out['position_mode'] = {'selected': selected, 'active': active, 'supported': POSITION_MODES}
         if active is None:
             out['rtk'] = {'stale': True}
     load = load_telemetry(snap.get('oid_load'), now)

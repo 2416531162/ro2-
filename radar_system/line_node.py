@@ -116,7 +116,7 @@ class LineNode(Node):
         # 全站仪模式：开始作业检查要看全站仪状态（锁定、设站）和最近一个点多久以前
         self._ts_status = None      # (收到时刻, /gnss/status dict)
         self._ts_fix_at = None      # 最近一个全站仪定位点的收到时刻（本机单调时钟）
-        if self.position_source == 'total_station':
+        if self.position_source in position_mode.STATION_MODES:
             self.create_subscription(String, '/gnss/status', self.on_gnss_status, 2)
         self.create_subscription(Imu, '/imu', self.on_imu, 20)
         self.create_subscription(Imu, '/imu/data', self.on_attitude, 10)
@@ -149,7 +149,7 @@ class LineNode(Node):
     def on_gnss(self, msg):
         try:
             m = json.loads(msg.data)
-            if (m.get('source') == 'TOTAL_STATION') != (self.position_source == 'total_station'):
+            if (m.get('source') == 'TOTAL_STATION') != (self.position_source in position_mode.STATION_MODES):
                 return
             self.mission.on_gnss(m)
             if m.get('source') == 'TOTAL_STATION' and m.get('kind') == 'fix':
@@ -168,7 +168,7 @@ class LineNode(Node):
     def ts_start_problem(self, cmd, now):
         """全站仪模式开始作业前检查（只挡 TS_GATED_COMMANDS）：不能开始返回原因（App 原样显示），能开始 None。
         原因由全站仪节点按 ln160 状态算好（total_station.start_problem），这里再按收到的最近一个点补一次「数据超过 2 s」。"""
-        if self.position_source != 'total_station' or cmd.get('cmd') not in TS_GATED_COMMANDS:
+        if self.position_source not in position_mode.STATION_MODES or cmd.get('cmd') not in TS_GATED_COMMANDS:
             return None
         if self._ts_status is None or now - self._ts_status[0] > TS_STATUS_MAX_AGE_S:
             return '全站仪定位节点没有状态，不能开始作业'
@@ -375,6 +375,8 @@ class LineNode(Node):
                     ok, message = True, '已使用该定位模式'
                 except (ValueError, OSError) as exc:
                     ok, message = False, '定位模式切换失败：' + str(exc)
+        elif self.position_source == position_mode.STATION_NO_IMU and cmd.get('cmd') in ('imu_source', 'tilt', 'imu_zero'):
+            ok, message = False, '当前全站仪模式不使用 IMU，切换定位模式后可设置'
         elif cmd.get('cmd') == 'imu_source':
             ok,message = self.select_imu(cmd)
         elif cmd.get('cmd') in ('tilt', 'imu_zero'):
@@ -559,14 +561,19 @@ def single_antenna_config(config):
                                ground_speed_still=False)
 
 
-def total_station_config(config):
+def total_station_config(config, *, no_imu=False):
     """全站仪（user_rules.POSITION_SOURCE = 'total_station'，2026-11-29 用户「棱镜在喷嘴的上方」）：棱镜当单天线——
     同 single_antenna_config 按 IMU 航向 + 轨迹定车头，杠杆臂换成棱镜位置（user_rules.TS_PRISM_XY，喷头正上方），
     倾斜补偿按棱镜离地高（TS_PRISM_HEIGHT_M）由融合做（全站仪测的是棱镜中心，不像单天线接收机自己补过）。
     全站仪没点只推算 TS_LOST_STOP_S（2 s），满了不可控、原地停车（用户 12-02「2s 没数据就要停车」），不用卫星的 9 s。"""
-    return dataclasses.replace(single_antenna_config(config), antenna_xy=tuple(rules.TS_PRISM_XY),
-                               antenna_height_m=rules.TS_PRISM_HEIGHT_M, tilt_compensation_enabled=True,
-                               rtk_hold_s=rules.TS_LOST_STOP_S)
+    station = dataclasses.replace(single_antenna_config(config), antenna_xy=tuple(rules.TS_PRISM_XY),
+                                  antenna_height_m=rules.TS_PRISM_HEIGHT_M, tilt_compensation_enabled=True,
+                                  rtk_hold_s=rules.TS_LOST_STOP_S)
+    if not no_imu:
+        return station
+    return dataclasses.replace(station, wheel_heading_only=True, tilt_compensation_enabled=False,
+                               sensor_failover_enabled=False, track_lag_m=0.0,
+                               course_align_distance_m=0.25, control_sigma_yaw_deg=3.0)
 
 
 def main():
@@ -577,11 +584,11 @@ def main():
     mission_dir.mkdir(parents=True, exist_ok=True)
     config = load_fusion_config(gnss_fusion, os.path.join(home, 'rtk', 'fusion.json'))
     single = single_antenna_config(config)
-    if selection.source == 'total_station':
+    if selection.source in position_mode.STATION_MODES:
         # 全站仪：融合一开始就按棱镜那套；全站仪 (0, 0) 当本地坐标原点，车的本地坐标就是全站仪坐标（total_station 模块说明）
-        config = single = total_station_config(config)
+        config = single = total_station_config(config, no_imu=selection.source == position_mode.STATION_NO_IMU)
     fusion = gnss_fusion.GnssFusion(config)
-    if selection.source == 'total_station':
+    if selection.source in position_mode.STATION_MODES:
         fusion.set_origin(rules.TS_ORIGIN_LAT, rules.TS_ORIGIN_LON, rules.TS_ORIGIN_HEIGHT_M)
     mission = LineMission(fusion, gnss_fusion, single_config=single,
                           state_path=str(mission_dir / 'line_state.json'),

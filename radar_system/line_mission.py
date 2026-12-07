@@ -33,6 +33,7 @@ from gnss_latency import GnssLatencyEstimator
 from robot_core.config import CONTROL_DT, PROFILE
 from robot_core.kinematics import ChassisGeometry
 import user_rules as rules
+from position_mode import STATION_MODES
 
 SELECT_TIMEOUT_S = 3.0
 ANTENNA_STALE_S = 2.0       # 天线定位这么久没更新就不在状态里报
@@ -248,6 +249,9 @@ class LineMission:
         self.body = tuple(float(v) for v in body)
         if path_config is None:
             self.path_cfg = differential_config(self.path_cfg)
+        if getattr(getattr(fusion, 'config', None), 'wheel_heading_only', False):
+            self.path_cfg = dataclasses.replace(self.path_cfg, straight_imu_first=None,
+                                                arc_imu_first=False, arc_partial_imu_first=False)
         if nozzle_x is None:
             from runtime_config import PROFILE
             nozzle_x = (PROFILE['drive']['nozzle_x_m'], -PROFILE['drive'].get('nozzle_right_m', 0.0))
@@ -414,7 +418,7 @@ class LineMission:
         self._innovation = self._jump = None
 
     def _total_station(self):
-        return (self.position_source or rules.POSITION_SOURCE) == 'total_station'
+        return (self.position_source or rules.POSITION_SOURCE) in STATION_MODES
 
     def _station_changed(self):
         """全站仪重新设站：坐标系换了，按旧坐标系定的车头（IMU 航向角 + 偏移）和位置都不能再用，融合整个重来
@@ -475,6 +479,8 @@ class LineMission:
     def on_imu(self, t, gyro_z, yaw=None, roll=None, pitch=None):
         """yaw：IMU 自己算的航向角（弧度，左转为正）。融合 yaw_input = 'angle' 时用它的增量推算航向。
         roll / pitch：IMU 算好的横滚、俯仰（弧度，REP-103），融合做倾斜补偿用；两个都有才给。"""
+        if getattr(getattr(self.fusion, 'config', None), 'wheel_heading_only', False):
+            return
         extra = {} if yaw is None else {'yaw': yaw}
         if roll is not None and pitch is not None:
             extra.update(roll=roll, pitch=pitch)
@@ -805,7 +811,8 @@ class LineMission:
             return 0.0, 0.0, None
         done, cmd = o['done'], o['cmd']
         if done == 'far':
-            self._end_orient('往前走了 %.1f m 还没定出车头（卫星不是固定解或定位跳动），已停车' % o['dist'])
+            source = '棱镜定位' if self._total_station() else '卫星定位'
+            self._end_orient('往前走了 %.1f m 还没定出车头，请检查%s，已停车' % (o['dist'], source))
         elif done != 'ok':
             self._end_orient('定车头中止：%s' % done)
         elif cmd is None:
@@ -1568,7 +1575,7 @@ class LineMission:
                if not isinstance(hold_limit, bool) and isinstance(hold_limit, (int, float))
                and math.isfinite(hold_limit) and hold_limit > 0 else {}),
             **({'speed_source': speed_src} if speed_src in ('wheel', 'gnss_doppler') else {}),
-            **({'yaw_source': yaw_src} if yaw_src in ('imu', 'wheel') else {}),
+            **({'yaw_source': yaw_src} if yaw_src in ('imu', 'wheel', 'wheel_course') else {}),
             speed=round(p.speed, 3), quality=p.quality, usable=p.usable_for_control,
             sigma_xy=round(p.sigma_xy, 4), sigma_yaw_deg=round(math.degrees(p.sigma_yaw), 3),
             reasons=list(p.reasons), rtk_trusted=bool(getattr(p, 'rtk_trusted', False)))

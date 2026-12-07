@@ -95,9 +95,11 @@ class Link:
 
 
 class TotalStationNode(Node):
-    def __init__(self, link=None, config=None, clock=time.monotonic, start=True, input_kind=None, wall=time.time):
+    def __init__(self, link=None, config=None, clock=time.monotonic, start=True, input_kind=None,
+                 wall=time.time, position_source='total_station'):
         super().__init__('rtk_node')            # 和卫星节点同名：app、作业记录按这个名字认定位节点
         self.clock, self.wall = clock, wall
+        self.position_source = position_source
         self.config = config or TsConfig()
         self.stream = TotalStationStream(self.config)
         self.input = input_kind or rules.TS_INPUT
@@ -246,7 +248,7 @@ class TotalStationNode(Node):
                     rtk='FIXED' if fresh else 'NONE', sats=0, diff_age=None,
                     sigma_h=round(self.config.sigma_m, 4) if fresh else None,
                     heading_sol=None, heading_ok=False, position_baseline=None, baseline_m=None, heading=None,
-                    source='total_station', port_open=ts['connected'], port_error=ts['error'],
+                    source=self.position_source, port_open=ts['connected'], port_error=ts['error'],
                     total_station=ts)
 
     def publish_status(self):
@@ -260,7 +262,7 @@ class TotalStationNode(Node):
 
 def main(selection=None):
     rclpy.init()
-    node = TotalStationNode()
+    node = TotalStationNode(position_source=selection.source if selection else 'total_station')
     # ln160 输入时没有读线程，不看 'serial'（不然看门狗等不到心跳会让 systemd 重启服务）
     if node.input == 'ln160':
         watchdog.start('ros')

@@ -103,6 +103,7 @@ class FusionConfig:
     # （Gen5 的 HDA536T，2026-09-28 用户要求）。两种都只管转了多少，朝哪由双天线定：融合航向 = IMU 航向角 +
     # 双天线不断校准的偏移，零偏状态就是这个偏移的漂移率。
     yaw_input: str = 'rate'
+    wheel_heading_only: bool = False  # 全站仪位移校准车头，两轮反馈推算转角。
     yaw_resolution_deg: float = 0.01        # IMU 航向角分辨率（HDA536T 0.01°）：相邻两帧的差按它放宽尖峰门限
     # 差速车 + 航向角模式：两帧航向角之差折成的转速在这以内都收，不按里程计卡（原地转最快 0.8 rad/s ≈ 46°/s，再留余量）。
     # 里程计低速时读小：2026-09-30 实车原地转向收尾、低速修方向时 IMU 5–24°/s，里程计只有它的 1/3–1/5，有时还反向；
@@ -311,7 +312,7 @@ class FusionConfig:
                 continue
             if name in ('continuous_output', 'heading_bias_learning', 'wheel_increment_enabled',
                         'wheel_scale_auto', 'sensor_failover_enabled', 'tilt_compensation_enabled', 'ground_speed_still',
-                        'heading_course_check', 'dual_heading_init_only', 'still_freeze_yaw'):
+                        'heading_course_check', 'dual_heading_init_only', 'still_freeze_yaw', 'wheel_heading_only'):
                 if type(value) is not bool:
                     raise ValueError(name + ' 必须是布尔值')
                 continue
@@ -828,11 +829,11 @@ class GnssFusion:
         return accepted
 
     def add_imu(self, s: ImuSample):
-        if math.isfinite(s.t) and math.isfinite(s.gyro_z):
+        if not self.config.wheel_heading_only and math.isfinite(s.t) and math.isfinite(s.gyro_z):
             self._add(1, s)
 
     def add_heading(self, s: DualHeading):
-        if math.isfinite(s.t):
+        if not self.config.wheel_heading_only and math.isfinite(s.t):
             # 拒绝重复/过旧测向之后再维护互检，避免坏样本改变未来质量判断。
             if (s.t <= self._last[2] or (s.t, 2) <= self._base_key
                     or (self._s.t is not None and s.t < self._s.t - self.config.history_s)):
@@ -1082,7 +1083,8 @@ class GnssFusion:
         s.scale_turn = next_scale_turn
         if dg < dt:
             # 没有 IMU 的那段：里程计推的按 1°/√s 再加转角的 10%（原地转时万向轮打滑），什么都没有按 5°/√s
-            qh += (math.radians(1.) ** 2 * do + (0.1 * s.wheel_yaw * do) ** 2
+            wheel_time = 0.0 if cfg.wheel_heading_only and stationary else do
+            qh += (math.radians(1.) ** 2 * wheel_time + (0.1 * s.wheel_yaw * do) ** 2
                    + math.radians(5.) ** 2 * max(0., dt - dg - do))
         s.p = (
             xx + 2*a*xh + 2*b*xb + a*a*hh + 2*a*b*hb + b*b*bb + qc + qa*cs*cs,
@@ -1186,6 +1188,10 @@ class GnssFusion:
 
     def _wheel(self, sample):
         s, cfg = self._s, self.config
+        if cfg.wheel_heading_only and (sample.t - s.wheel_t > cfg.sensor_timeout_s + 1e-9
+                                      or s.wheel_epoch != sample.epoch):
+            s.yaw_ready = False
+            s.align = None
         # 断档才重来（静止判定、标定段）；10 Hz 时丢一帧就是 0.2 s，按至少 3 个采样周期算断档
         if sample.t - s.wheel_t > max(cfg.sensor_timeout_s, 3 * cfg.wheel_sample_period_s):
             s.stationary_since = None
@@ -1944,6 +1950,9 @@ class GnssFusion:
             self._end_segment()
             return  # 降权、离群位置不作为航向冲突的独立恢复证据。
         if cfg.course_align_distance_m > 0:
+            if cfg.wheel_heading_only and s.t - s.wheel_t > cfg.sensor_timeout_s + 1e-9:
+                s.align = None
+                return
             self._imu_course(sample, xy)
             return
         if not self._straight_ready():
@@ -2048,6 +2057,9 @@ class GnssFusion:
         d = s.odo - odo
         mid = yaw + _wrap(s.yaw - yaw) / 2
         drx, dry, dist = drx + d*math.cos(mid + c_mid), dry + d*math.sin(mid + c_mid), dist + abs(d)
+        if cfg.wheel_heading_only and s.yaw_ready:
+            # 偏心棱镜随原地转动划弧，也能校正轮速推算的车头角度。初次定车头仍需前进。
+            dist = max(dist, math.hypot(off[0] - ox0, off[1] - oy0))
         if track:
             need = cfg.track_heading_distance_m
         else:
@@ -2059,8 +2071,11 @@ class GnssFusion:
         pdx, pdy = drx + off[0] - ox0, dry + off[1] - oy0
         fdx, fdy = xy[0] - fx0, xy[1] - fy0
         shift = math.hypot(fdx, fdy)
-        if shift < 0.5 * need or math.hypot(pdx, pdy) < 0.5 * need:
+        model_shift = math.hypot(pdx, pdy)
+        if shift < 0.5 * need or model_shift < 0.5 * need:
             return
+        if cfg.wheel_heading_only and not 0.65 * model_shift <= shift <= 1.35 * model_shift:
+            return  # 打滑或定位跳动时不以这段位移定车头。
         delta = math.atan2(pdx*fdy - pdy*fdx, pdx*fdx + pdy*fdy)
         if s.yaw_ready and abs(delta) > math.radians(ALIGN_MAX_DEG):
             return
@@ -2265,7 +2280,9 @@ class GnssFusion:
             quality = 'INVALID'
             reasons.append('heading_uninitialized')
             usable = False
-        if not self._has_heading():
+        if cfg.wheel_heading_only:
+            reasons.append('wheel_course_heading')
+        elif not self._has_heading():
             reasons.append('heading_unavailable')
             if s.t - s.course_t <= cfg.heading_timeout_s:
                 reasons.append('course_heading')
@@ -2312,16 +2329,18 @@ class GnssFusion:
                 usable = False
         # IMU 断了或不再用：双天线测向有效就照常能开（航向以测向为主），没有测向才不可控
         imu_down = s.imu_mismatch or s.t - s.imu_valid_t > cfg.sensor_timeout_s + 1e-9
-        if s.imu_mismatch:
-            reasons.append('imu_mismatch')
-        elif imu_down:
-            reasons.append('imu_stale')
-        if imu_down and not self._has_heading():
-            usable = False
+        if not cfg.wheel_heading_only:
+            if s.imu_mismatch:
+                reasons.append('imu_mismatch')
+            elif imu_down:
+                reasons.append('imu_stale')
+            if imu_down and not self._has_heading():
+                usable = False
         if cfg.tilt_compensation_enabled and cfg.antenna_height_m > 0 and self._lever()[2] is not None:
             reasons.append('tilt_uncompensated')    # 填了天线高度但这会儿没做倾斜补偿：只提示，不停车
         wheel_replaced = self._wheel_replacement()
-        if s.t - s.wheel_t > cfg.wheel_timeout_s + 1e-9:
+        wheel_timeout = cfg.sensor_timeout_s if cfg.wheel_heading_only else cfg.wheel_timeout_s
+        if s.t - s.wheel_t > wheel_timeout + 1e-9:
             reasons.append('wheel_hold' if wheel_replaced else 'wheel_stale')
             if not wheel_replaced:
                 usable = False
@@ -2353,16 +2372,23 @@ class GnssFusion:
             # 用户规则（见 TRUSTED_FRESH_S）：双固定 + 测向基线 0.35–0.45 m 就以卫星为准，轮速、IMU 断了或对不上、
             # 互检、推算预算都不算定位错误：照常可用，等级报固定解，不带任何原因
             quality, usable, reasons = 'RTK_FIXED', True, []
+        yaw_rate, yaw_source = s.gyro - s.bias, 'wheel' if imu_down else 'imu'
+        fallback_age = max(0., s.t - s.imu_valid_t) if imu_down else 0.
+        if cfg.wheel_heading_only:
+            yaw_rate, yaw_source = self._turn_rate(), 'wheel_course'
+        elif imu_down and cfg.sensor_failover_enabled:
+            yaw_rate = s.wheel_yaw
+        if cfg.wheel_heading_only or wheel_replaced:
+            fallback_age = max(0., s.t - s.wheel_t)
         return FusedPose(s.t, x, y, _wrap(yaw), s.doppler_speed if wheel_replaced else s.speed*s.wheel_cal.applied,
-                         s.wheel_yaw if imu_down and cfg.sensor_failover_enabled else s.gyro-s.bias, sigma_xy, sigma_yaw, s.bias, self._mount,
+                         yaw_rate, sigma_xy, sigma_yaw, s.bias, self._mount,
                          quality, usable, tuple(reasons),
                          (s.p[0], s.p[1], s.p[2], s.p[4], s.p[5], s.p[7]),
                          max(0.0, s.t - s.fixed_t), s.hold_distance, s.hold_turn,
                          math.sqrt(max(0.0, s.p[9])), correction, heading_correction,
                          s.wheel_cal.error if cfg.wheel_scale_auto else None,
                          s.wheel_time_uncertainty, s.motion_error, s.motion_error_rate,
-                         'gnss_doppler' if wheel_replaced else 'wheel', 'wheel' if imu_down else 'imu',
-                         max(0., s.t-s.wheel_t) if wheel_replaced else max(0., s.t-s.imu_valid_t) if imu_down else 0.,
+                         'gnss_doppler' if wheel_replaced else 'wheel', yaw_source, fallback_age,
                          max(cfg.wheel_noise_mps, s.wheel_sigma)*math.sqrt(cfg.wheel_sample_period_s)
                          if cfg.sensor_failover_enabled and s.wheel_source == 'encoder'
                          and s.t-s.wheel_t <= cfg.sensor_timeout_s and not imu_down else None,

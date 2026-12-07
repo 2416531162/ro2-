@@ -3,6 +3,7 @@
 """全站仪定位（user_rules.POSITION_SOURCE = 'total_station'，2026-11-29 用户「不用卫星，用全站仪，棱镜在喷嘴的上方」）：
 一行 xyz 怎么认、坐标轴、延迟、换成融合用的定位消息（全站仪坐标就是车的本地坐标），融合按棱镜杠杆臂、棱镜高做倾斜补偿，
 任务层照单天线那套定车头、开始作业；rtk 服务入口改跑全站仪节点。"""
+import json
 import math
 import os
 import random
@@ -25,6 +26,7 @@ import line_node  # noqa: E402
 import total_station as ts  # noqa: E402
 import user_rules as rules  # noqa: E402
 from line_mission import LineMission  # noqa: E402
+from position_mode import STATION_NO_IMU, Selection  # noqa: E402
 from test_single_antenna import gen5_configs  # noqa: E402
 
 
@@ -99,8 +101,9 @@ class Car:
     """直线车（同 test_single_antenna.Car）：棱镜在喷头正上方（user_rules.TS_PRISM_XY、高 TS_PRISM_HEIGHT_M），
     全站仪 10 Hz、1 mm 抖动、晚 TS_LATENCY_S 收到，按「北,东,高」一行发；车身横滚 roll_deg（左侧抬起为正）。"""
 
-    def __init__(self, mission, yaw_deg=30.0, x=12.0, y=-5.0, roll_deg=0.0):
+    def __init__(self, mission, yaw_deg=30.0, x=12.0, y=-5.0, roll_deg=0.0, use_imu=True):
         self.m = mission
+        self.use_imu = use_imu
         self.stream = ts.TotalStationStream()
         self.x, self.y, self.v, self.odo = x, y, 0.0, 0.0     # 后轴中心，全站仪坐标的东、北
         self.yaw = math.radians(yaw_deg)
@@ -121,9 +124,11 @@ class Car:
         c, s = math.cos(yaw), math.sin(yaw)
         return x + c * ax - s * ay, y + s * ax + c * ay
 
-    def sense(self):
-        self.m.on_imu(self.t, 0.0, self.imu_yaw, roll=self.roll, pitch=0.0)
-        self.m.on_wheel(self.t, self.v, 0.0)
+    def sense(self, turn_rate=0.0, *, wheel=True):
+        if self.use_imu:
+            self.m.on_imu(self.t, turn_rate, self.imu_yaw, roll=self.roll, pitch=0.0)
+        if wheel:
+            self.m.on_wheel(self.t, self.v, turn_rate)
         if round(self.t * 1000) % 100 == 0:
             e, n = self.prism(self.t - rules.TS_LATENCY_S)
             line = '%.4f,%.4f,%.4f\r\n' % (n + self.rng.gauss(0, .001), e + self.rng.gauss(0, .001), 0.3)
@@ -162,12 +167,14 @@ def nozzle_error(pose, car):
     return out[0][0] - out[1][0], out[0][1] - out[1][1]
 
 
-def mission():
+def mission(*, no_imu=False):
     dual, _ = gen5_configs()
-    cfg = line_node.total_station_config(dual)
+    cfg = line_node.total_station_config(dual, no_imu=no_imu)
     fusion = gf.GnssFusion(cfg)
     fusion.set_origin(rules.TS_ORIGIN_LAT, rules.TS_ORIGIN_LON, rules.TS_ORIGIN_HEIGHT_M)
-    return LineMission(fusion, gf, single_config=cfg), fusion
+    m = LineMission(fusion, gf, single_config=cfg)
+    m.position_source = STATION_NO_IMU if no_imu else 'total_station'
+    return m, fusion
 
 
 def orient(m, car):
@@ -252,8 +259,13 @@ class TotalStationMission(unittest.TestCase):
         self.assertLess(math.hypot(*nozzle_error(pose, car)), 0.004)
 
     def test_route_start_orients_then_runs_on_total_station_coordinates(self):
-        m, fusion = mission()
-        car = Car(m, yaw_deg=40.0)
+        for no_imu in (False, True):
+            with self.subTest(no_imu=no_imu):
+                self._start_route(no_imu)
+
+    def _start_route(self, no_imu):
+        m, _ = mission(no_imu=no_imu)
+        car = Car(m, yaw_deg=40.0, use_imu=not no_imu)
         car.run(1.0)
         c, s = math.cos(car.yaw), math.sin(car.yaw)
         fx, fy = m.nozzle or (0.0, 0.0)
@@ -269,6 +281,74 @@ class TotalStationMission(unittest.TestCase):
             if m.phase == 'RUNNING':
                 break
         self.assertEqual(phases, ['ORIENTING', 'SELECTING', 'RUNNING'])
+
+
+class WithoutImu(unittest.TestCase):
+    def test_initial_heading_and_pivot_use_only_prism_and_wheels(self):
+        m, fusion = mission(no_imu=True)
+        car = Car(m, use_imu=False)
+        car.run(1.0)
+        self.assertIn('heading_uninitialized', fusion.pose(car.t).reasons)
+        self.assertIn('车头已确定', orient(m, car))
+        car.run(0.5)
+        self.assertFalse(fusion.config.tilt_compensation_enabled)
+        self.assertIsNone(m.path_cfg.straight_imu_first)
+
+        rate = math.radians(30)
+        for _ in range(150):
+            car.t = round(car.t + .02, 3)
+            car.yaw += rate * .02
+            car.hist.append((car.t, car.x, car.y, car.yaw))
+            car.sense(rate)
+            pose = fusion.pose(car.t)
+            self.assertTrue(pose.usable_for_control, (car.t, pose.reasons))
+            self.assertEqual(pose.yaw_source, 'wheel_course')
+        self.assertAlmostEqual(math.degrees(gf._wrap(pose.yaw - car.yaw)), 0.0, delta=2.0)
+
+    def test_missing_wheels_or_prism_stops_and_wheel_gap_clears_heading(self):
+        m, fusion = mission(no_imu=True)
+        car = Car(m, use_imu=False)
+        car.run(1.0)
+        self.assertIn('车头已确定', orient(m, car))
+        car.run(.5)
+        for _ in range(125):
+            car.t = round(car.t + .02, 3)
+            m.on_wheel(car.t, 0.0, 0.0)
+        pose = fusion.pose(car.t)
+        self.assertFalse(pose.usable_for_control)
+        self.assertIn('rtk_fixed_timeout', pose.reasons)
+        car.run(.5)
+        self.assertTrue(fusion.pose(car.t).usable_for_control)
+        for _ in range(20):
+            car.t = round(car.t + .02, 3)
+            car.sense(wheel=False)
+        self.assertIn('wheel_stale', fusion.pose(car.t).reasons)
+        car.run(.5)
+        self.assertIn('heading_uninitialized', fusion.pose(car.t).reasons)
+        self.assertIn('车头已确定', orient(m, car))
+
+    def test_mode_round_trip_and_shared_station_routes(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import app_link
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'position_mode.json'
+            current = Selection.load(path, rollback=Path(tmp) / 'missing')
+            self.assertTrue(current.select('total_station'))
+            station = Selection.load(path)
+            self.assertTrue(station.select(STATION_NO_IMU))
+            selected = Selection.load(path)
+            self.assertEqual(json.loads(path.read_text())['source'], 'total_station')
+            self.assertEqual(selected.source, STATION_NO_IMU)
+            self.assertEqual(selected.mission_dir, station.mission_dir)
+        request = app_link.parse_command(json.dumps(dict(type='position_mode', id='mode-1', source=STATION_NO_IMU)))
+        self.assertEqual(request['source'], STATION_NO_IMU)
+        snap = {'line': {'_rx_monotonic': 10.0, 'position_mode': STATION_NO_IMU},
+                'gnss': {'_rx_monotonic': 10.0, 'source': STATION_NO_IMU, 'total_station': {}}}
+        tel = app_link.build_telemetry(snap, now=10.0, seq=1)
+        self.assertEqual(tel['position_mode']['active'], STATION_NO_IMU)
+        self.assertIn(STATION_NO_IMU, tel['position_mode']['supported'])
 
 
 class NodeEntry(unittest.TestCase):
