@@ -79,6 +79,41 @@ def simulate(angle=90.,module=pt,**kwargs):
 
 
 class PivotFeedback(unittest.TestCase):
+    def test_no_imu_turn_holds_when_estimated_heading_is_close_but_uncertain(self):
+        tr = tracker()
+        before = pose()
+        before.yaw_source, before.sigma_yaw = 'wheel_course', 1.3 * DEG
+        for _ in range(20):
+            tr.update(before, DT)
+        self.assertTrue(tr.switching and tr.status()['pivoting'])
+
+        # The field log had a 0.15-degree estimate error and 2.57-degree uncertainty.
+        after = pose(89.85 * DEG)
+        after.yaw_source, after.sigma_yaw = 'wheel_course', 2.57 * DEG
+        for _ in range(330):
+            vx, _ = tr.update(after, DT)
+            self.assertEqual(vx, 0.0)
+            if tr.st.state == 'ABORTED':
+                break
+        self.assertTrue(tr.switching)
+        self.assertEqual(tr.st.reason, 'pivot_heading_uncertain')
+
+    def test_no_imu_turn_can_continue_after_confirming_heading(self):
+        tr = tracker()
+        before = pose()
+        before.yaw_source, before.sigma_yaw = 'wheel_course', 1.3 * DEG
+        for _ in range(20):
+            tr.update(before, DT)
+
+        after = pose(89.85 * DEG)
+        after.yaw_source, after.sigma_yaw = 'wheel_course', 1.0 * DEG
+        for _ in range(70):
+            tr.update(after, DT)
+            if not tr.switching:
+                break
+        self.assertFalse(tr.switching)
+        self.assertEqual(tr.st.state, 'RUNNING')
+
     def test_zero_command_does_not_end_turn_while_vehicle_is_rolling_back(self):
         tr=tracker()
         for _ in range(20):tr.update(pose(),DT)

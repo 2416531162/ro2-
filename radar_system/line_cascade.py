@@ -34,6 +34,7 @@ REASON_TEXT = {
     'imu_stale': 'IMU 数据中断',
     'no_imu': '没有 IMU 航向（/imu/data）',
     # 路线 / 场地作业（path_tracker.SectionTracker）的中止原因；原来直接把英文代码显示给用户（2026-10-04）
+    'pivot_heading_uncertain': '原地转向后无法确认车头方向，已停车，请重新定车头',
     'pivot_timeout': '原地转向没转到位（转了 20 s，或补转 2 次仍差 5° 以上）',
     'not_stopped_at_cusp': '换向前车没停稳',
     'off_line': '偏离路线太远',

@@ -287,7 +287,7 @@ class Ln160Worker:
             self.enabled = False
             self._save()
             if self.session is not None:
-                self._station_event('disconnect')      # 操作员断开要先停转、停跟踪：同 LaserLevelControl 作废
+                self._station_event('disconnect')      # 停止采集，坐标系保留
             if self.session is not None and self.sock is not None:
                 # 先停转（点动、跟踪都停），等 SMOTR 应答或 2.6 s 再关串口
                 self.session.jog(0, 0)

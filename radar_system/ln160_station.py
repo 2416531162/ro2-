@@ -229,7 +229,10 @@ def validate_known(d):
 
 
 GOOD_QUALITY = ('valid', 'averaging')       # 同 ln160.GOOD_QUALITY（用户：只有 valid / averaging 能出定位）
-INVALIDATING_QUALITY = {'tilt': '仪器倾斜超出补偿范围', 'leveling': '仪器在整平'}
+INTERRUPTED_QUALITY = {'tilt': '仪器倾斜超出补偿范围', 'leveling': '仪器在整平'}
+INTERRUPTED_EVENTS = {'leveling': '操作员启动或停止了整平', 'stop_tracking': '操作员停止了跟踪',
+                      'disconnect': '操作员断开了全站仪'}
+LEGACY_INTERRUPTION_REASONS = set(INTERRUPTED_QUALITY.values()) | set(INTERRUPTED_EVENTS.values())
 
 
 class StationManager:
@@ -265,6 +268,7 @@ class StationManager:
 
     # ---- 存盘 --------------------------------------------------------------
     def _restore(self, d):
+        recovered = False
         try:
             mode = d.get('mode')
             if mode in ('instrument', 'resection', 'manual'):
@@ -274,6 +278,10 @@ class StationManager:
                 self.valid = bool(d.get('valid'))
                 self.reason = None if self.valid else str(d.get('reason') or '坐标系已失效')[:120]
                 self.applied_at = d.get('applied_at') if _finite(d.get('applied_at')) else None
+                if not self.valid and self.applied_at is not None and self.reason in LEGACY_INTERRUPTION_REASONS:
+                    # 保留旧版本因测量中断作废的原点、方向和坐标系标识。
+                    self.valid, self.reason = True, None
+                    recovered = True
                 if self.valid:
                     # 车端重启（节点重启）同蓝牙断开：不作废，但这段时间仪器怎样车上不知道，如实提示
                     self.gap = {'seconds': None, 'at': None, 'kind': 'restart'}
@@ -286,6 +294,8 @@ class StationManager:
                     self.known[name] = validate_known(known.get(name))
                 except ValueError:
                     pass
+        if recovered:
+            self._save()
 
     def _save(self):
         if not self.path:
@@ -304,11 +314,14 @@ class StationManager:
         self.capture = None
         self._save()
 
-    def invalidate(self, reason):
-        """坐标系作废（照搬 LaserLevelControl 的失效条件）。观测值、进行中的采集一起作废；已知点草稿留着。"""
+    def interrupt_capture(self, reason):
         self.observed.clear()
         if self.capture is not None and self.capture.state == 'capturing':
             self.capture.state, self.capture.message = 'failed', '采集被打断：%s' % reason
+
+    def invalidate(self, reason):
+        """换仪器或测量参数变化时，作废坐标系和本次观测。"""
+        self.interrupt_capture(reason)
         if not self.valid:
             return False
         self.valid = False
@@ -318,10 +331,12 @@ class StationManager:
         return True
 
     def operator_event(self, kind):
-        """操作员动作 → 作废（ln160 节点在转发 App 指令时调）。返回是否真的作废了一个有效坐标系。"""
-        text = {'leveling': '操作员启动或停止了整平', 'settings': '改了仪器参数', 'stop_tracking': '操作员停止了跟踪',
-                'disconnect': '操作员断开了全站仪'}.get(kind)
-        return self.invalidate(text) if text else False
+        """返回操作员动作是否让已应用的坐标系失效。"""
+        if kind == 'settings':
+            return self.invalidate('改了仪器参数')
+        if kind in INTERRUPTED_EVENTS:
+            self.interrupt_capture(INTERRUPTED_EVENTS[kind])
+        return False
 
     def connected(self, now, wall=None):
         """蓝牙连上：断开期间不作废（用户 12-01），只记下断开了多久给 App 提示「期间仪器状态未知」。
@@ -333,19 +348,17 @@ class StationManager:
     def disconnected(self, now):
         if self.disconnected_at is None:
             self.disconnected_at = now
-        self.observed.clear()
-        if self.capture is not None and self.capture.state == 'capturing':
-            self.capture.state, self.capture.message = 'failed', '采集被打断：蓝牙断开'
+        self.interrupt_capture('蓝牙断开')
 
     # ---- 读数 --------------------------------------------------------------
     def on_mfild(self, d, t_mono, t_wall):
-        """一帧 MFILD（ln160.parse_mfild 的 dict）。倾斜 / 整平读数作废坐标系；能用的读数喂采集；
+        """一帧 MFILD（ln160.parse_mfild 的 dict）。倾斜或整平时暂停采集并保留坐标系；有效读数继续喂采集。
         坐标系有效且读数能用时返回场地点，否则 None（失锁、倾斜、整平、仪器报错都不出点，不沿用上一点）。"""
         if not d:
             return None
         q = d.get('quality')
-        if q in INVALIDATING_QUALITY:
-            self.invalidate(INVALIDATING_QUALITY[q])
+        if q in INTERRUPTED_QUALITY:
+            self.interrupt_capture(INTERRUPTED_QUALITY[q])
             return None
         if q not in self.qualities:
             return None

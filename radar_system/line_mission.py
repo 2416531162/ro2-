@@ -1462,6 +1462,10 @@ class LineMission:
                 # 还没开喷就偏离、第一个线头没过起喷门槛：不结束任务，渐停后就近重新接入（REENTRY_MAX）
                 return vx, wz, None
             self._finish('中止：%s' % REASON_TEXT.get(why, why))
+            if why == 'pivot_heading_uncertain':
+                # 已停稳但轮速推算无法确认转角，下一次需重新用棱镜位移定车头。
+                self.fusion.switch_config(self.fusion.config)
+                self.pose = None
             return 0.0, 0.0, None
         return vx, wz, None
 

@@ -258,16 +258,16 @@ class Manager(unittest.TestCase):
         self.assertEqual(d['quality'], 'error')
         self.assertIsNone(self.m.on_mfild(d, 2.0, 2.0))
 
-    def test_tilt_and_leveling_invalidate(self):
-        for bad, why in ((mfild(tilt=0), '仪器倾斜超出补偿范围'), (mfild(leveling=1), '仪器在整平')):
-            with self.subTest(why=why):
-                self.m.command({'action': 'origin'}, 1.0, 1000.0)
-                gen = self.m.generation
-                self.assertIsNone(self.m.on_mfild(bad, 2.0, 2.0))
-                self.assertFalse(self.m.valid)
-                self.assertEqual(self.m.reason, why)
-                self.assertGreater(self.m.generation, gen)
-                self.assertIsNone(self.m.on_mfild(mfild(), 3.0, 3.0))   # 恢复正常读数也不自动恢复
+    def test_tilt_and_leveling_reject_points_without_changing_frame(self):
+        self.m.command({'action': 'origin'}, 1.0, 1000.0)
+        before = self.m.on_mfild(mfild(), 1.5, 1.5)
+        for bad in (mfild(tilt=0), mfild(leveling=1)):
+            self.assertIsNone(self.m.on_mfild(bad, 2.0, 2.0))
+            self.assertTrue(self.m.valid)
+            after = self.m.on_mfild(mfild(), 3.0, 3.0)
+            self.assertEqual(after['frame'], before['frame'])
+            self.assertEqual(after['generation'], before['generation'])
+            self.assertEqual((after['east'], after['north']), (before['east'], before['north']))
 
     def test_reconnect_keeps_frame_and_reports_gap(self):
         self.m.command({'action': 'origin'}, 1.0, 1000.0)
@@ -279,13 +279,14 @@ class Manager(unittest.TestCase):
         self.assertEqual(self.m.gap, {'seconds': 7.5, 'at': 1016.5, 'kind': 'bluetooth'})
         self.assertIsNotNone(self.m.on_mfild(mfild(), 18.0, 1017.0))
 
-    def test_operator_events_invalidate(self):
-        for kind in ('leveling', 'settings', 'stop_tracking', 'disconnect'):
-            with self.subTest(kind=kind):
-                self.m.command({'action': 'origin'}, 1.0, 1000.0)
-                self.assertTrue(self.m.operator_event(kind))
-                self.assertFalse(self.m.valid)
-        self.assertFalse(self.m.operator_event('jog'))
+    def test_operator_interruptions_keep_frame_and_settings_can_invalidate(self):
+        self.m.command({'action': 'origin'}, 1.0, 1000.0)
+        for kind in ('leveling', 'stop_tracking', 'disconnect'):
+            self.assertFalse(self.m.operator_event(kind))
+            self.assertTrue(self.m.valid)
+            self.assertEqual(self.m.applied_at, 1000.0)
+        self.assertTrue(self.m.operator_event('settings'))
+        self.assertFalse(self.m.valid)
 
     def test_persists_across_restart(self):
         self.m.command({'action': 'manual', 'east': 5.0, 'north': 6.0, 'elevation': 1.0, 'zero_azimuth_deg': 30.0},
@@ -299,7 +300,10 @@ class Manager(unittest.TestCase):
         self.assertEqual(again.known['A']['prism_height'], 1.0)
         self.m.invalidate('仪器在整平')
         again = st.StationManager(self.path)
-        self.assertEqual((again.valid, again.reason), (False, '仪器在整平'))
+        self.assertEqual((again.valid, again.reason, again.applied_at), (True, None, 1000.0))
+        self.assertEqual(again.station, st.Station(5.0, 6.0, 1.0, 30.0))
+        again.invalidate('已更换全站仪，请重新设站')
+        self.assertFalse(st.StationManager(self.path).valid)
         broken = Path(self.tmp.name) / 'broken.json'
         broken.write_text('{"mode":"manual","station":{"east":"x"},"valid":true}', encoding='utf-8')
         self.assertEqual(st.StationManager(str(broken)).mode, 'none')
@@ -449,15 +453,15 @@ class WorkerForwarding(unittest.TestCase):
         snap = self.worker.status()
         self.assertEqual((snap['station']['mode'], snap['station']['valid']), ('instrument', True))
 
-    def test_operator_leveling_invalidates_and_reports(self):
+    def test_operator_leveling_keeps_station(self):
         self.connect()
         self.worker.command({'op': 'station', 'action': 'origin'})
         self.worker.command({'op': 'send', 'cmd': 'LSLON', 'params': []})
         self.steps(1)
-        self.assertFalse(self.worker.station.valid)
-        self.assertTrue(any(r['cmd'] == 'station' and '作废' in r['message'] for r in self.worker.results))
+        self.assertTrue(self.worker.station.valid)
+        self.assertFalse(any(r['cmd'] == 'station' and '作废' in r['message'] for r in self.worker.results))
 
-    def test_stop_tracking_settings_and_disconnect_invalidate(self):
+    def test_stop_tracking_and_disconnect_keep_station(self):
         for msg in ({'op': 'send', 'cmd': 'SMOTR', 'params': []},
                     {'op': 'settings', 'settings': {'buzzer': 1, 'power_off': 4, 'prism_type': 1, 'diameter': 34,
                                                     'constant': -7, 'temperature': 15, 'pressure': 1013}},
@@ -468,7 +472,7 @@ class WorkerForwarding(unittest.TestCase):
                 self.worker.command({'op': 'station', 'action': 'origin'})
                 self.worker.command(msg)
                 self.steps(1)
-                self.assertFalse(self.worker.station.valid)
+                self.assertEqual(self.worker.station.valid, msg['op'] != 'settings')
 
     def test_bluetooth_drop_keeps_frame(self):
         inst = self.connect()
