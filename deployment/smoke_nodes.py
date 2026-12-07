@@ -35,6 +35,19 @@ def check_rtk():
         node.shutdown()
         node.destroy_node()
 
+    # 使用真实 rclpy 构造全站仪定位节点，覆盖从卫星模式切换后的入口。
+    from position_mode import STATION_MODES
+    from total_station_node import TotalStationNode
+    for source in STATION_MODES:
+        node = TotalStationNode(position_source=source, start=False)
+        try:
+            node.publish_status()
+            status = node.status()
+            assert status['source'] == source and status['rtk'] == 'NONE', status
+        finally:
+            node.shutdown()
+            node.destroy_node()
+
 
 def check_line():
     import json

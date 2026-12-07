@@ -137,7 +137,7 @@ class TotalStationNode(Node):
         now = self.get_clock().now()
         return Time(nanoseconds=now.nanoseconds - int(max(0.0, self.clock() - t) * 1e9)).to_msg()
 
-    def handle(self, data, t_rx):
+    def feed_bytes(self, data, t_rx):
         """收到一段字节：凑整行、换成定位消息发出去。返回发了几个点。"""
         with self.lock:
             messages = self.stream.feed(data, t_rx)
@@ -207,7 +207,7 @@ class TotalStationNode(Node):
                     data = self.link.read()
                     now = self.clock()
                     watchdog.tick('serial')
-                    if data and self.handle(data, now):
+                    if data and self.feed_bytes(data, now):
                         last_point = now
                     if now - last_point > rules.TS_RECONNECT_S:
                         raise OSError('%.0f s 没收到能用的点' % rules.TS_RECONNECT_S)
