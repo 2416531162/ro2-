@@ -1629,6 +1629,7 @@ class LineMission:
         # 收尾减速最多 job_pivot_brake_rad_s2（Gen5 2.0，规划仍按 pivot_accel 1.0，留余量停准）
         return dict(pivot_rate=self.geo.job_pivot_rate_rad_s, pivot_accel=self.geo.pivot_accel_rad_s2,
                     pivot_brake=self.geo.job_pivot_brake_rad_s2, reverse_gain=1.0,
+                    coarse_pivot=self._total_station(),
                     reverse_mps=DIFF_REVERSE_MPS, settle_s=DIFF_SETTLE_S, paint_offset_limit_m=offset_limit(),
                     constant_straight_speed=True, constant_paint_speed=True, **({'reverse_runup': True} if route else {}))
 

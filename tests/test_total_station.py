@@ -259,6 +259,12 @@ class TotalStationMission(unittest.TestCase):
         self.assertGreater(shift, 0.03)
         self.assertLess(math.hypot(*nozzle_error(pose, car)), 0.004)
 
+    def test_section_options_select_coarse_turn_for_both_station_modes(self):
+        m, _ = mission()
+        for source in ('gnss', 'total_station', STATION_NO_IMU):
+            m.position_source = source
+            self.assertEqual(m.section_options()['coarse_pivot'], source != 'gnss')
+
     def test_route_start_orients_then_runs_on_total_station_coordinates(self):
         for no_imu in (False, True):
             with self.subTest(no_imu=no_imu):

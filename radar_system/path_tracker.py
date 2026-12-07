@@ -2921,7 +2921,8 @@ class SectionTracker:
                  still_mps=0.02, settle_s=0.3, switch_timeout_s=5.0, pivot_rate=None, pivot_accel=1.0,
                  pivot_tol=math.radians(1.0), pivot_timeout_s=20.0, pivot_stop_tol=0.005,
                  pivot_min=math.radians(rules.PIVOT_MIN_DEG), pivot_retries=2, pivot_floor=0.1, paint_offset_limit_m=None,
-                 constant_straight_speed=False, reverse_runup=False, constant_paint_speed=False, pivot_brake=None):
+                 constant_straight_speed=False, reverse_runup=False, constant_paint_speed=False, pivot_brake=None,
+                 coarse_pivot=False):
         """pivot_rate 不为 None（差速车）：下一段起点车头方向与车差 pivot_min 以上时，停稳后原地转过去再开，
         起步时也一样；角速度不超过 pivot_rate、角加速度不超过 pivot_accel。None 为不原地转（测试、纯几何调用）。
         原地转仍按 pivot_tol 瞄准；转完差 pivot_min 以内不补转，直接慢速往前开，万向轮回正、车头由跟踪纠正
@@ -2935,6 +2936,7 @@ class SectionTracker:
         if type(constant_straight_speed) is not bool:
             raise ValueError('直线定速策略必须是布尔值')
         self.constant_straight_speed = constant_straight_speed
+        self.coarse_pivot = coarse_pivot
         if type(constant_paint_speed) is not bool:raise ValueError('喷线定速策略必须是布尔值')
         self.constant_paint_speed=constant_paint_speed
         # 普通路线（不是场地作业）的接入：倒车接入后的第一段喷线段起步锁车头 REVERSE_HOLD_M；路线中间拐角的倒车照旧
@@ -3119,7 +3121,7 @@ class SectionTracker:
         self.switching = False          # 段尾已停车指令，等车停稳换向（差速车还可能要原地转向）
         self._next = 1                  # 换段时要开始的那一段（起步前原地转向时是 0）
         self._pivot = None              # 原地转向的目标车头方向；None 为没在转
-        self._wheel_entry_correction = False
+        self._pivot_entry_correction = False
         self._w = self._pivot_t = 0.0   # 原地转向当前下发的角速度、已经转了多久
         self._pivot_direction = 1.0
         self._pivot_remaining = self._pivot_last_yaw = 0.0
@@ -3296,7 +3298,7 @@ class SectionTracker:
             self._integral = integral
         self._paint_integral = integral
         self.index, self.switching, self._pivot = 0, False, None
-        self._wheel_entry_correction = False
+        self._pivot_entry_correction = False
         self._turn_clock = 0.0
         self._turn_sent.clear()
         self._done = [0.0, 0, 0.0]
@@ -3314,7 +3316,7 @@ class SectionTracker:
         if not tr.start(self._view(sec, pose), integral=sec.direction * self._integral):
             st.state, st.reason = 'IDLE', tr.st.reason
             return False
-        self._wheel_entry_correction = getattr(pose, 'yaw_source', None) == 'wheel_course'
+        self._pivot_entry_correction = self.coarse_pivot
         st.state, st.reason, st.stats = 'RUNNING', '', {}
         self._sync()
         return True
@@ -3373,10 +3375,10 @@ class SectionTracker:
         sec, tr = self.sections[self.index], self.trackers[self.index]
         tr.speed_limit_mps = self.speed_limit_mps
         travel = self._view(sec, pose)
-        if self._wheel_entry_correction and pose.usable_for_control:
+        if self._pivot_entry_correction and pose.usable_for_control:
             _, _, angle, _ = tr.locate(travel.x, travel.y, travel.yaw, tr.st.s)
-            self._wheel_entry_correction = abs(angle) > self.pivot_min
-            if self._wheel_entry_correction:
+            self._pivot_entry_correction = abs(angle) > self.pivot_min
+            if self._pivot_entry_correction:
                 cap = rules.TS_PIVOT_ENTRY_SPEED_MPS
                 tr.speed_limit_mps = cap if tr.speed_limit_mps is None else min(cap, tr.speed_limit_mps)
         v, w = tr.update(travel, dt)
@@ -3421,8 +3423,7 @@ class SectionTracker:
             if self._wait > self.switch_timeout_s:
                 st.state, st.reason = 'ABORTED', 'not_stopped_at_cusp'
             return 0.0, 0.0
-        wheel_course = getattr(pose, 'yaw_source', None) == 'wheel_course'
-        if self.pivot_rate is not None and self._misaligned(i, pose) and (not wheel_course or self._turns == 0):
+        if self.pivot_rate is not None and self._misaligned(i, pose) and (not self.coarse_pivot or self._turns == 0):
             if self._turns > self.pivot_retries:        # 转了 1 + pivot_retries 次还差 pivot_min 以上：车转不过去
                 st.state, st.reason = 'ABORTED', 'pivot_timeout'
                 return 0.0, 0.0
@@ -3434,7 +3435,7 @@ class SectionTracker:
             # 回弹补偿：往这边多转一点，停下回弹后正好在真目标（PivotRebound）
             self._pivot_target = self._pivot
             self._pivot_comp = (self._rebound.compensation(self._pivot_direction)
-                                if self._rebound is not None and not wheel_course else 0.0)
+                                if self._rebound is not None and not self.coarse_pivot else 0.0)
             self._pivot_remaining += self._pivot_direction*self._pivot_comp
             self._pivot_braking = self._pivot_slowing = False
             self._pivot_rate_excess = 0.0
@@ -3459,7 +3460,7 @@ class SectionTracker:
             return 0.0, 0.0
         self._integral = seed
         self.index, self.switching = i, False
-        self._wheel_entry_correction = wheel_course
+        self._pivot_entry_correction = self.coarse_pivot
         self._sync()
         return 0.0, 0.0
 
@@ -3515,13 +3516,13 @@ class SectionTracker:
                 and getattr(sec, 'field_role', None) == 'paint'
                 and not all(piece.straight for piece in sec.path.pieces))
 
-    def _pivot_angle_tolerance(self, pose):
-        if getattr(pose, 'yaw_source', None) == 'wheel_course':
+    def _pivot_angle_tolerance(self):
+        if self.coarse_pivot:
             return math.radians(rules.TS_PIVOT_APPROX_DEG)
         return self.pivot_min
 
     def _misaligned(self, i, pose):
-        return abs(wrap(self._heading(i) - pose.yaw)) > self._pivot_angle_tolerance(pose)
+        return abs(wrap(self._heading(i) - pose.yaw)) > self._pivot_angle_tolerance()
 
     def _turn(self, pose, dt):
         """同向连续转动、反馈确认收尾；坡上回退时恢复本次推力，实测停稳后才结束或补转。"""
@@ -3548,11 +3549,10 @@ class SectionTracker:
         self._pivot_rate_excess += (excess-self._pivot_rate_excess)*dt/(.1+dt)
         remaining = self._pivot_direction*(self._pivot_remaining-ahead)
         remaining -= self._pivot_rate_excess*self._pivot_delay_s
-        wheel_course = getattr(pose, 'yaw_source', None) == 'wheel_course'
-        completion_tol = self._pivot_angle_tolerance(pose)
-        tolerance = completion_tol if wheel_course else self.pivot_tol * (0.5 if self.cfg.delay_s > 0 else 1.0)
+        completion_tol = self._pivot_angle_tolerance()
+        tolerance = completion_tol if self.coarse_pivot else self.pivot_tol * (0.5 if self.cfg.delay_s > 0 else 1.0)
         actual = self._pivot_direction*self._pivot_remaining
-        if wheel_course and not self._pivot_braking:
+        if self.coarse_pivot and not self._pivot_braking:
             turning_command = abs(expected) >= min(self.pivot_floor, self.pivot_rate) - 1e-9
             no_progress = turning_command and self._pivot_direction * pose.yaw_rate < .05
             self._pivot_no_progress_s = self._pivot_no_progress_s + dt if no_progress else 0.0
@@ -3567,7 +3567,7 @@ class SectionTracker:
         short = (self._pivot_braking and abs(self._w)<1e-9
                  and self._pivot_brake_s>=self._pivot_delay_s+.15
                  and actual>completion_tol)
-        if not wheel_course and not self._pivot_recovering and (self._pivot_rollback_s>=.15 or short):
+        if not self.coarse_pivot and not self._pivot_recovering and (self._pivot_rollback_s>=.15 or short):
             self._pivot_braking = self._pivot_slowing = False
             self._pivot_brake_s = self._pivot_rollback_s = self._pivot_settle_s = 0.0
             self._pivot_recovering = True
@@ -3605,9 +3605,9 @@ class SectionTracker:
             # 发出了零速不等于车停稳；保留目标，给回退恢复留在同一次尝试中。
             still = stationary(pose,self.still_mps,yaw_limit=.05) and abs(ahead)<=1e-4
             self._pivot_settle_s = self._pivot_settle_s+dt if still else 0.0
-            if self._pivot_settle_s >= self.settle_s - 1e-9 and (wheel_course or actual <= completion_tol):
+            if self._pivot_settle_s >= self.settle_s - 1e-9 and (self.coarse_pivot or actual <= completion_tol):
                 # 欠转先按上面的 short 恢复；真正越过目标则交回 _switch 的有界反向补转。
-                if not wheel_course and self._rebound is not None and self._pivot_target is not None:
+                if not self.coarse_pivot and self._rebound is not None and self._pivot_target is not None:
                     # 停稳了：离真目标还差多少（没转够为正）学到这个方向的回弹补偿上
                     self._rebound.learn(self._pivot_direction, self._pivot_comp,
                                         self._pivot_direction*wrap(self._pivot_target-pose.yaw))

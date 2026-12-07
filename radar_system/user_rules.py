@@ -479,7 +479,7 @@ ENTRY_TURNS = ('pivot', 'arc')
 ENTRY_ARC_LEARN_M = 0.5
 # 原地转：车头差超过这么多才转（09-30）
 PIVOT_MIN_DEG = 5.0
-# 全站仪无 IMU：原地转只做一次粗对准。余下的角差用低速跟踪消除。
+# 全站仪模式：原地转只做一次粗对准。余下的角差用低速跟踪消除。
 TS_PIVOT_APPROX_DEG = 10.0
 TS_PIVOT_ENTRY_SPEED_MPS = 0.2
 TS_PIVOT_STALL_S = 1.2

@@ -19,10 +19,10 @@ GEO=ChassisGeometry(drive='differential',track_m=.675,diff_min_radius_m=.5,pivot
 def pose(yaw=0., rate=0., usable=True):
     return NS(x=0.,y=0.,yaw=yaw,speed=0.,yaw_rate=rate,usable_for_control=usable)
 
-def tracker(angle=90., module=pt):
+def tracker(angle=90., module=pt, *, coarse_pivot=False):
     cfg=replace(module.differential_config(module.PathConfig()),straight_imu_enabled=False)
     tr=module.SectionTracker([module.Section(1,module.Path((0.,0.,angle*DEG),[(3.,0.)]))],cfg,GEO,
-                             pivot_rate=.8,pivot_accel=1.,settle_s=.2)
+                             pivot_rate=.8,pivot_accel=1.,settle_s=.2,coarse_pivot=coarse_pivot)
     assert tr.start(pose())
     return tr
 
@@ -80,7 +80,7 @@ def simulate(angle=90.,module=pt,**kwargs):
 
 class PivotFeedback(unittest.TestCase):
     def test_no_imu_turn_can_continue_when_angle_matches_with_high_uncertainty(self):
-        tr = tracker()
+        tr = tracker(coarse_pivot=True)
         before = pose()
         before.yaw_source = 'wheel_course'
         for _ in range(20):
@@ -96,7 +96,7 @@ class PivotFeedback(unittest.TestCase):
         self.assertEqual(tr.st.state, 'RUNNING')
 
     def test_no_imu_turn_stops_once_and_corrects_remaining_angle_while_creeping(self):
-        tr = tracker()
+        tr = tracker(coarse_pivot=True)
         before = pose()
         before.yaw_source = 'wheel_course'
         for _ in range(20):
@@ -120,8 +120,25 @@ class PivotFeedback(unittest.TestCase):
         self.assertGreater(speed, 0)
         self.assertLessEqual(speed, pt.rules.TS_PIVOT_ENTRY_SPEED_MPS + 1e-9)
 
+    def test_total_station_with_imu_also_finishes_after_one_coarse_turn(self):
+        tr = tracker(coarse_pivot=True)
+        before = pose()
+        before.yaw_source = 'imu'
+        for _ in range(20):
+            tr.update(before, DT)
+        tr._pivot_braking = True
+        after = pose(82.0 * DEG)
+        after.yaw_source = 'imu'
+        for _ in range(80):
+            tr.update(after, DT)
+            if not tr.switching:
+                break
+        self.assertFalse(tr.switching)
+        self.assertEqual(tr._turns, 1)
+        self.assertEqual(tr._pivot_recoveries, 0)
+
     def test_no_imu_turn_does_not_drive_with_a_large_remaining_angle(self):
-        tr = tracker()
+        tr = tracker(coarse_pivot=True)
         before = pose()
         before.yaw_source = 'wheel_course'
         for _ in range(20):
@@ -138,7 +155,7 @@ class PivotFeedback(unittest.TestCase):
         self.assertEqual(tr._turns, 1)
 
     def test_no_imu_turn_stops_trying_when_wheels_no_longer_make_progress(self):
-        tr = tracker()
+        tr = tracker(coarse_pivot=True)
         stationary = pose()
         stationary.yaw_source = 'wheel_course'
         for _ in range(220):
