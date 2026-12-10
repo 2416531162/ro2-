@@ -27,3 +27,6 @@ rk3588_dashboard/
 0[0-9]、*/
 10、*/
 【*
+
+# 从 GitHub Releases 下载的实车作业数据，不入库
+job_data/
